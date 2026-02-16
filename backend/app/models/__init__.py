@@ -19,6 +19,8 @@ from .content_strategy import (
     TopicIdea, IdeaStatus, IdeaPriority,
     ContentCalendarEvent
 )
+from .commercial_policy import CommercialScorePolicy
+from .metrics_sync_job import MetricsSyncJob, MetricsSyncStatus
 
 __all__ = [
     "Article",
@@ -55,4 +57,7 @@ __all__ = [
     "IdeaStatus",
     "IdeaPriority",
     "ContentCalendarEvent",
+    "CommercialScorePolicy",
+    "MetricsSyncJob",
+    "MetricsSyncStatus",
 ]

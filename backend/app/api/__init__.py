@@ -16,7 +16,8 @@ from . import (
     multiplatform,
     preview,
     rss_sources,
-    image_providers
+    image_providers,
+    commercial_growth,
 )
 
 __all__ = [
@@ -37,5 +38,6 @@ __all__ = [
     "multiplatform",
     "preview",
     "rss_sources",
-    "image_providers"
+    "image_providers",
+    "commercial_growth",
 ]

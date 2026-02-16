@@ -89,6 +89,15 @@ class Settings(BaseSettings):
     WECHAT_APP_SECRET: Optional[str] = None
     WECHAT_TOKEN_CACHE_TTL: int = 7200  # 2 hours
 
+    # Commercial Metrics Sync
+    METRICS_SYNC_API_URL: Optional[str] = None
+    METRICS_SYNC_API_KEY: Optional[str] = None
+    METRICS_SYNC_TIMEOUT_SECONDS: float = 20.0
+
+    # Publish Compliance Gate
+    PUBLISH_COMPLIANCE_GATE_ENABLED: bool = True
+    PUBLISH_DECLARED_QUALIFICATIONS: list[str] = []
+
     # Image Processing
     IMAGE_MAX_SIZE: int = 10 * 1024 * 1024  # 10MB
     IMAGE_ALLOWED_FORMATS: list = ["jpg", "jpeg", "png", "webp"]
@@ -194,6 +203,32 @@ class Settings(BaseSettings):
             return ""
 
         return value.rstrip("/")
+
+    @field_validator("PUBLISH_DECLARED_QUALIFICATIONS", mode="before")
+    @classmethod
+    def parse_publish_declared_qualifications(cls, v):
+        """兼容 JSON 数组与逗号分隔字符串的资质标识配置。"""
+        if v is None:
+            return []
+
+        if isinstance(v, list):
+            return [str(item).strip() for item in v if str(item).strip()]
+
+        if isinstance(v, str):
+            value = v.strip()
+            if not value:
+                return []
+
+            if value.startswith("[") and value.endswith("]"):
+                import json
+                parsed = json.loads(value)
+                if isinstance(parsed, list):
+                    return [str(item).strip() for item in parsed if str(item).strip()]
+                return []
+
+            return [item.strip() for item in value.split(",") if item.strip()]
+
+        return []
 
     class Config:
         env_file = [str(PROJECT_ROOT / ".env"), str(BACKEND_ROOT / ".env")]

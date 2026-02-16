@@ -36,6 +36,8 @@ interface MultiplatformPublishDialogProps {
   articleTitle: string
 }
 
+const REMOVED_PLATFORM_IDS = new Set(['csdn', 'jianshu', 'segmentfault', 'oschina'])
+
 export default function MultiplatformPublishDialog({
   isOpen,
   onClose,
@@ -63,19 +65,21 @@ export default function MultiplatformPublishDialog({
         throw new Error(data?.detail || data?.message || '获取平台列表失败')
       }
 
-      const normalizedPlatforms: Platform[] = data.platforms.map((item: BackendPlatform) => {
-        const isReady = !!item.ready
-        return {
-          id: item.type,
-          name: item.name,
-          icon: item.icon,
-          enabled: isReady && item.type === 'wechat',
-          configured: !!item.configured,
-          implemented: !!item.implemented,
-          ready: isReady,
-          reason: item.reason || '',
-        }
-      })
+      const normalizedPlatforms: Platform[] = data.platforms
+        .filter((item: BackendPlatform) => !REMOVED_PLATFORM_IDS.has(item.type))
+        .map((item: BackendPlatform) => {
+          const isReady = !!item.ready
+          return {
+            id: item.type,
+            name: item.name,
+            icon: item.icon,
+            enabled: isReady && item.type === 'wechat',
+            configured: !!item.configured,
+            implemented: !!item.implemented,
+            ready: isReady,
+            reason: item.reason || '',
+          }
+        })
 
       setPlatforms(normalizedPlatforms)
     } catch (error) {

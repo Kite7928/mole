@@ -24,6 +24,35 @@ class ArticleImageService:
     
     def __init__(self):
         self.max_concurrent = 3  # 最大并发数
+
+    @staticmethod
+    def _pick_even_indices(total: int, count: int) -> List[int]:
+        """在 [0, total) 中均匀挑选 count 个索引。"""
+        if total <= 0 or count <= 0:
+            return []
+
+        if count >= total:
+            return list(range(total))
+
+        if count == 1:
+            return [total // 2]
+
+        step = (total - 1) / (count - 1)
+        selected: List[int] = []
+
+        for i in range(count):
+            candidate = round(i * step)
+
+            if selected and candidate <= selected[-1]:
+                candidate = selected[-1] + 1
+
+            max_allowed = total - (count - len(selected))
+            if candidate > max_allowed:
+                candidate = max_allowed
+
+            selected.append(candidate)
+
+        return selected
     
     async def generate_article_images(
         self,
@@ -244,24 +273,67 @@ class ArticleImageService:
         Returns:
             插入图片后的内容
         """
-        import re
-        
         lines = content.split("\n")
         new_lines = []
         image_index = 0
-        
-        for i, line in enumerate(lines):
+
+        heading_line_indices = [
+            idx for idx, line in enumerate(lines)
+            if line.startswith("## ") or line.startswith("### ")
+        ]
+
+        heading_insert_map: Dict[int, Dict[str, Any]] = {}
+        if heading_line_indices:
+            heading_pick_count = min(len(images), len(heading_line_indices))
+            picked_heading_indices = self._pick_even_indices(len(heading_line_indices), heading_pick_count)
+
+            for i, picked_idx in enumerate(picked_heading_indices):
+                heading_line_idx = heading_line_indices[picked_idx]
+                heading_insert_map[heading_line_idx] = images[i]
+
+        for line_idx, line in enumerate(lines):
             new_lines.append(line)
-            
-            # 检测 H2 标题（## 开头）
-            if line.startswith("## ") and image_index < len(images):
-                # 在标题后插入图片
-                img = images[image_index]
+
+            if line_idx in heading_insert_map:
+                img = heading_insert_map[line_idx]
                 img_markdown = f"\n![段落配图]({img['url']})\n"
                 new_lines.append(img_markdown)
                 image_index += 1
-        
-        return "\n".join(new_lines)
+
+        merged_content = "\n".join(new_lines)
+
+        # H2 数量不足时，兜底插入到普通段落后，确保正文配图数量达标
+        if image_index >= len(images):
+            return merged_content
+
+        paragraphs = merged_content.split("\n\n")
+        candidate_indices: List[int] = []
+        for idx, block in enumerate(paragraphs):
+            stripped = block.strip()
+            if not stripped:
+                continue
+            if stripped.startswith("#"):
+                continue
+            if stripped.startswith("![") or stripped.startswith("<img"):
+                continue
+            if "![段落配图](" in stripped:
+                continue
+            candidate_indices.append(idx)
+
+        remaining = len(images) - image_index
+        if remaining > 0 and candidate_indices:
+            pick_count = min(remaining, len(candidate_indices))
+            picked_candidates = self._pick_even_indices(len(candidate_indices), pick_count)
+
+            for picked_idx in picked_candidates:
+                if image_index >= len(images):
+                    break
+                paragraph_idx = candidate_indices[picked_idx]
+                img = images[image_index]
+                paragraphs[paragraph_idx] = f"{paragraphs[paragraph_idx]}\n\n![段落配图]({img['url']})"
+                image_index += 1
+
+        return "\n\n".join(paragraphs)
     
     async def regenerate_single_image(
         self,

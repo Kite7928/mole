@@ -26,6 +26,14 @@ from ..services.publish_service import (
 router = APIRouter(prefix="/publish", tags=["多平台发布"])
 
 
+def _ensure_platform_supported(platform_type: PlatformType) -> None:
+    if platform_type not in PLATFORM_INFO:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"不支持的平台: {platform_type.value}"
+        )
+
+
 # ============== 请求/响应模型 ==============
 
 class PlatformConfigRequest(BaseModel):
@@ -125,8 +133,7 @@ async def get_platforms(
         
         # 构建响应
         platforms = []
-        for platform_type in PlatformType:
-            info = PLATFORM_INFO.get(platform_type, {})
+        for platform_type, info in PLATFORM_INFO.items():
             config = configs.get(platform_type)
             
             platforms.append(PlatformConfigResponse(
@@ -167,7 +174,9 @@ async def save_platform_config(
     """
     try:
         from sqlalchemy import select
-        
+
+        _ensure_platform_supported(config.platform)
+
         # 查询是否已有配置
         query = select(PlatformConfig).where(
             PlatformConfig.platform == config.platform
@@ -256,7 +265,9 @@ async def publish_article(
             tags=request.tags or (article.get_tags_list() if hasattr(article, 'get_tags_list') else []),
             category=request.category
         )
-        
+        for platform in request.platforms:
+            _ensure_platform_supported(platform)
+
         # 创建发布任务记录
         task = PublishTask(
             name=f"发布文章: {content.title}",
@@ -403,6 +414,8 @@ async def test_platform_connection(
         测试结果
     """
     try:
+        _ensure_platform_supported(platform)
+
         publisher = publisher_manager.get_publisher(platform)
         if not publisher:
             return {
@@ -438,6 +451,8 @@ async def reload_platform_configs(db: AsyncSession):
         
         platform_configs = {}
         for config in configs:
+            if config.platform not in PLATFORM_INFO:
+                continue
             platform_configs[config.platform] = {
                 "cookies": config.cookies,
                 "token": config.token,

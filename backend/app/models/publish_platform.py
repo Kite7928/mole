@@ -8,7 +8,6 @@ from sqlalchemy.sql import func
 from ..core.database import Base
 import enum
 
-
 class PublishStatus(str, enum.Enum):
     """发布状态"""
     PENDING = "pending"         # 待发布
@@ -17,19 +16,13 @@ class PublishStatus(str, enum.Enum):
     FAILED = "failed"           # 发布失败
     PARTIAL = "partial"         # 部分成功
 
-
 class PlatformType(str, enum.Enum):
     """平台类型"""
     WECHAT = "wechat"           # 微信公众号
     ZHIHU = "zhihu"             # 知乎
     JUEJIN = "juejin"           # 掘金
     TOUTIAO = "toutiao"         # 今日头条
-    CSDN = "csdn"               # CSDN
-    JIANSHU = "jianshu"         # 简书
-    SEGMENTFAULT = "segmentfault"  # SegmentFault
-    OSCHINA = "oschina"         # 开源中国
     BILIBILI = "bilibili"       # B站专栏
-
 
 class PlatformConfig(Base):
     """平台配置模型 - 存储各平台的登录配置"""
@@ -59,7 +52,6 @@ class PlatformConfig(Base):
 
     def __repr__(self):
         return f"<PlatformConfig(platform='{self.platform.value}', enabled={self.is_enabled})>"
-
 
 class PublishRecord(Base):
     """发布记录模型 - 记录文章发布到各平台的历史"""
@@ -99,7 +91,6 @@ class PublishRecord(Base):
     def __repr__(self):
         return f"<PublishRecord(article_id={self.article_id}, platform='{self.platform.value}', status='{self.status.value}')>"
 
-
 # 定义复合索引以优化查询性能
 __table_args__ = (
     # 文章ID+平台复合索引：用于查询某文章的所有发布记录
@@ -114,7 +105,6 @@ __table_args__ = (
     # 优化场景：查询文章是否已成功发布到某平台
     ('ix_publish_records_article_status', 'article_id', 'status'),
 )
-
 
 class PublishTask(Base):
     """发布任务模型 - 批量发布任务"""
@@ -150,7 +140,6 @@ class PublishTask(Base):
     def __repr__(self):
         return f"<PublishTask(name='{self.name}', status='{self.status.value}')>"
 
-
 # 平台信息常量
 PLATFORM_INFO = {
     PlatformType.WECHAT: {
@@ -183,38 +172,6 @@ PLATFORM_INFO = {
         "description": "发布到头条号",
         "support_html": True,
         "support_markdown": False,
-        "need_login": True,
-    },
-    PlatformType.CSDN: {
-        "name": "CSDN",
-        "icon": "💻",
-        "description": "发布到CSDN博客",
-        "support_html": True,
-        "support_markdown": True,
-        "need_login": True,
-    },
-    PlatformType.JIANSHU: {
-        "name": "简书",
-        "icon": "📝",
-        "description": "发布到简书",
-        "support_html": False,
-        "support_markdown": True,
-        "need_login": True,
-    },
-    PlatformType.SEGMENTFAULT: {
-        "name": "SegmentFault",
-        "icon": "🔧",
-        "description": "发布到思否社区",
-        "support_html": True,
-        "support_markdown": True,
-        "need_login": True,
-    },
-    PlatformType.OSCHINA: {
-        "name": "开源中国",
-        "icon": "🌐",
-        "description": "发布到开源中国",
-        "support_html": True,
-        "support_markdown": True,
         "need_login": True,
     },
     PlatformType.BILIBILI: {

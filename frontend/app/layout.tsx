@@ -7,6 +7,7 @@ import Header from '@/components/layout/header'
 import Notifications from '@/components/ui/notifications'
 import { OnboardingProvider } from '@/components/onboarding/onboarding-provider'
 import { initGlobalClientErrorReporter } from '@/lib/client-error-reporter'
+import { initAnalytics } from '@/lib/analytics'
 
 export default function RootLayout({
   children,
@@ -15,6 +16,7 @@ export default function RootLayout({
 }) {
   useEffect(() => {
     initGlobalClientErrorReporter()
+    initAnalytics()
   }, [])
 
   return (

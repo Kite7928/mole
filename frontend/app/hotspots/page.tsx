@@ -20,7 +20,17 @@ import {
   ArrowRight,
   PenTool,
   FileText,
-  Send
+  Send,
+  SlidersHorizontal,
+  TrendingUp,
+  Tag,
+  ArrowUpDown,
+  Bookmark,
+  Share2,
+  BarChart3,
+  Zap,
+  Target,
+  Eye
 } from 'lucide-react'
 import Link from 'next/link'
 import { useRouter } from 'next/navigation'
@@ -74,6 +84,25 @@ export default function HotspotsPage() {
   const [isGeneratingOutline, setIsGeneratingOutline] = useState(false)
   const [generatedOutlines, setGeneratedOutlines] = useState<any[]>([])
   const [selectedNewsForOutline, setSelectedNewsForOutline] = useState<any>(null)
+
+  // 高级筛选状态
+  const [showAdvancedFilters, setShowAdvancedFilters] = useState(false)
+  const [minHeatScore, setMinHeatScore] = useState(0)
+  const [maxHeatScore, setMaxHeatScore] = useState(100)
+  const [timeRange, setTimeRange] = useState<'all' | '1h' | '6h' | '24h' | '7d'>('all')
+  const [sortBy, setSortBy] = useState<'hot' | 'time' | 'relevance'>('hot')
+  const [selectedCategories, setSelectedCategories] = useState<string[]>([])
+  const [savedFilters, setSavedFilters] = useState<Array<{name: string, filters: any}>>([])
+
+  // 分类数据
+  const categories = [
+    { id: 'tech', name: '科技', color: 'bg-blue-100 text-blue-700', icon: '💻' },
+    { id: 'business', name: '商业', color: 'bg-emerald-100 text-emerald-700', icon: '💼' },
+    { id: 'finance', name: '财经', color: 'bg-amber-100 text-amber-700', icon: '💰' },
+    { id: 'entertainment', name: '娱乐', color: 'bg-pink-100 text-pink-700', icon: '🎬' },
+    { id: 'social', name: '社会', color: 'bg-purple-100 text-purple-700', icon: '🏘️' },
+    { id: 'life', name: '生活', color: 'bg-green-100 text-green-700', icon: '🌱' },
+  ]
 
   useEffect(() => {
     fetchNews()
@@ -315,18 +344,68 @@ export default function HotspotsPage() {
   const selectedPlatformName = platforms.find((platform) => platform.id === selectedPlatform)?.name
 
   const filteredNews = hotNews.filter(news => {
+    // 搜索匹配
     const matchesSearch = !searchQuery || 
-      news.title.toLowerCase().includes(searchQuery.toLowerCase())
+      news.title.toLowerCase().includes(searchQuery.toLowerCase()) ||
+      news.summary?.toLowerCase().includes(searchQuery.toLowerCase())
 
-    if (selectedPlatform === 'all') {
-      return matchesSearch
-    }
-
-    const matchesPlatform =
+    // 平台筛选
+    const matchesPlatform = selectedPlatform === 'all' ||
       news.source === selectedPlatform ||
       (!!selectedPlatformName && news.sourceName === selectedPlatformName)
 
-    return matchesSearch && matchesPlatform
+    // 热度范围筛选
+    const matchesHeatRange = news.hotScore >= minHeatScore && news.hotScore <= maxHeatScore
+
+    // 时间范围筛选（基于 publishedAt 字符串）
+    let matchesTimeRange = true
+    if (timeRange !== 'all') {
+      const timeMap: Record<string, number> = {
+        '1h': 60 * 60 * 1000,
+        '6h': 6 * 60 * 60 * 1000,
+        '24h': 24 * 60 * 60 * 1000,
+        '7d': 7 * 24 * 60 * 60 * 1000
+      }
+      const threshold = timeMap[timeRange]
+      if (threshold && news.created_at) {
+        const newsTime = new Date(news.created_at).getTime()
+        const now = Date.now()
+        matchesTimeRange = (now - newsTime) <= threshold
+      }
+    }
+
+    // 分类筛选（使用模拟的分类匹配，实际可根据后端数据调整）
+    const matchesCategory = selectedCategories.length === 0 || 
+      selectedCategories.some(cat => {
+        // 简单的关键词匹配逻辑
+        const keywords: Record<string, string[]> = {
+          'tech': ['科技', '技术', 'AI', '人工智能', '芯片', '5G', '互联网'],
+          'business': ['商业', '公司', '企业', '市场', '品牌', '创业'],
+          'finance': ['财经', '股票', '基金', '投资', '经济', '金融'],
+          'entertainment': ['娱乐', '明星', '电影', '音乐', '综艺', '影视'],
+          'social': ['社会', '民生', '教育', '医疗', '环保', '公益'],
+          'life': ['生活', '健康', '美食', '旅游', '家居', '时尚']
+        }
+        const words = keywords[cat] || []
+        return words.some(word => 
+          news.title.includes(word) || news.summary?.includes(word)
+        )
+      })
+
+    return matchesSearch && matchesPlatform && matchesHeatRange && matchesTimeRange && matchesCategory
+  }).sort((a, b) => {
+    // 排序逻辑
+    if (sortBy === 'hot') {
+      return b.hotScore - a.hotScore
+    } else if (sortBy === 'time') {
+      return new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime()
+    } else if (sortBy === 'relevance' && searchQuery) {
+      // 相关度排序（标题匹配优先）
+      const aInTitle = a.title.toLowerCase().includes(searchQuery.toLowerCase()) ? 2 : 0
+      const bInTitle = b.title.toLowerCase().includes(searchQuery.toLowerCase()) ? 2 : 0
+      return (bInTitle + b.hotScore / 100) - (aInTitle + a.hotScore / 100)
+    }
+    return b.hotScore - a.hotScore
   })
 
   // 公众号创作者专属写作风格
@@ -392,59 +471,229 @@ export default function HotspotsPage() {
           </div>
         )}
 
-        {/* 搜索和筛选 */}
-        <div className="flex flex-col md:flex-row gap-4">
-          <div className="relative flex-1 max-w-md">
-            <Search className="absolute left-4 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
-            <input
-              type="text"
-              placeholder="搜索热点话题..."
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-white border border-slate-200 text-sm focus:outline-none focus:border-violet-400 focus:ring-2 focus:ring-violet-100"
-            />
-          </div>
-
-          <div className="flex items-center gap-3">
-            <div className="flex bg-white border border-slate-200 rounded-xl p-1 gap-1 overflow-x-auto max-w-full">
-              {platformsLoading ? (
-                <div className="px-3 py-1.5 text-sm text-slate-400">加载中...</div>
-              ) : (
-                platforms.map((platform) => (
-                  <button
-                    key={platform.id}
-                    onClick={() => setSelectedPlatform(platform.id)}
-                    className={`px-3 py-1.5 rounded-lg text-sm font-medium transition-colors ${
-                      selectedPlatform === platform.id
-                        ? 'bg-violet-500 text-white'
-                        : 'text-slate-600 hover:bg-slate-100'
-                    }`}
-                  >
-                    {platform.name}
-                  </button>
-                ))
-              )}
+        {/* 搜索和基础筛选 */}
+        <div className="flex flex-col gap-4">
+          <div className="flex flex-col md:flex-row gap-4">
+            <div className="relative flex-1 max-w-md">
+              <Search className="absolute left-4 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
+              <input
+                type="text"
+                placeholder="搜索热点话题、关键词..."
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-white border border-slate-200 text-sm focus:outline-none focus:border-violet-400 focus:ring-2 focus:ring-violet-100"
+              />
             </div>
 
-            <div className="flex bg-white border border-slate-200 rounded-xl p-1">
+            <div className="flex items-center gap-3">
+              <div className="flex bg-white border border-slate-200 rounded-xl p-1 gap-1 overflow-x-auto max-w-full">
+                {platformsLoading ? (
+                  <div className="px-3 py-1.5 text-sm text-slate-400">加载中...</div>
+                ) : (
+                  platforms.map((platform) => (
+                    <button
+                      key={platform.id}
+                      onClick={() => setSelectedPlatform(platform.id)}
+                      className={`px-3 py-1.5 rounded-lg text-sm font-medium transition-colors whitespace-nowrap ${
+                        selectedPlatform === platform.id
+                          ? 'bg-violet-500 text-white'
+                          : 'text-slate-600 hover:bg-slate-100'
+                      }`}
+                    >
+                      {platform.name}
+                    </button>
+                  ))
+                )}
+              </div>
+
               <button
-                onClick={() => setViewMode('grid')}
-                className={`p-1.5 rounded-lg ${viewMode === 'grid' ? 'bg-slate-100' : ''}`}
+                onClick={() => setShowAdvancedFilters(!showAdvancedFilters)}
+                className={`flex items-center gap-2 px-4 py-2 rounded-xl border text-sm font-medium transition-colors ${
+                  showAdvancedFilters
+                    ? 'bg-violet-50 border-violet-300 text-violet-700'
+                    : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
+                }`}
               >
-                <Grid3x3 className="w-4 h-4 text-slate-600" />
+                <SlidersHorizontal className="w-4 h-4" />
+                高级筛选
+                {(minHeatScore > 0 || maxHeatScore < 100 || timeRange !== 'all' || selectedCategories.length > 0) && (
+                  <span className="w-2 h-2 rounded-full bg-violet-500"></span>
+                )}
               </button>
-              <button
-                onClick={() => setViewMode('list')}
-                className={`p-1.5 rounded-lg ${viewMode === 'list' ? 'bg-slate-100' : ''}`}
-              >
-                <List className="w-4 h-4 text-slate-600" />
-              </button>
+
+              <div className="flex bg-white border border-slate-200 rounded-xl p-1">
+                <button
+                  onClick={() => setViewMode('grid')}
+                  className={`p-1.5 rounded-lg ${viewMode === 'grid' ? 'bg-slate-100' : ''}`}
+                >
+                  <Grid3x3 className="w-4 h-4 text-slate-600" />
+                </button>
+                <button
+                  onClick={() => setViewMode('list')}
+                  className={`p-1.5 rounded-lg ${viewMode === 'list' ? 'bg-slate-100' : ''}`}
+                >
+                  <List className="w-4 h-4 text-slate-600" />
+                </button>
+              </div>
             </div>
           </div>
+
+          {/* 高级筛选面板 */}
+          {showAdvancedFilters && (
+            <div className="bg-white rounded-2xl border border-slate-200 p-6 space-y-6">
+              {/* 热度范围 */}
+              <div>
+                <div className="flex items-center justify-between mb-3">
+                  <label className="text-sm font-medium text-slate-700 flex items-center gap-2">
+                    <TrendingUp className="w-4 h-4 text-orange-500" />
+                    热度范围
+                  </label>
+                  <span className="text-sm text-slate-500">
+                    {minHeatScore} - {maxHeatScore} 分
+                  </span>
+                </div>
+                <div className="flex items-center gap-4">
+                  <input
+                    type="range"
+                    min="0"
+                    max="100"
+                    value={minHeatScore}
+                    onChange={(e) => setMinHeatScore(Math.min(Number(e.target.value), maxHeatScore - 10))}
+                    className="flex-1 accent-violet-500"
+                  />
+                  <input
+                    type="range"
+                    min="0"
+                    max="100"
+                    value={maxHeatScore}
+                    onChange={(e) => setMaxHeatScore(Math.max(Number(e.target.value), minHeatScore + 10))}
+                    className="flex-1 accent-violet-500"
+                  />
+                </div>
+                <div className="flex justify-between mt-1 text-xs text-slate-400">
+                  <span>0分</span>
+                  <span>50分</span>
+                  <span>100分</span>
+                </div>
+              </div>
+
+              {/* 时间范围 */}
+              <div>
+                <label className="text-sm font-medium text-slate-700 flex items-center gap-2 mb-3">
+                  <Clock className="w-4 h-4 text-blue-500" />
+                  时间范围
+                </label>
+                <div className="flex flex-wrap gap-2">
+                  {[
+                    { id: 'all', name: '全部时间', icon: '📅' },
+                    { id: '1h', name: '1小时内', icon: '⚡' },
+                    { id: '6h', name: '6小时内', icon: '⏰' },
+                    { id: '24h', name: '24小时内', icon: '📆' },
+                    { id: '7d', name: '7天内', icon: '📊' },
+                  ].map((time) => (
+                    <button
+                      key={time.id}
+                      onClick={() => setTimeRange(time.id as any)}
+                      className={`flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-medium transition-colors ${
+                        timeRange === time.id
+                          ? 'bg-blue-50 border border-blue-200 text-blue-700'
+                          : 'bg-slate-50 border border-slate-200 text-slate-600 hover:bg-slate-100'
+                      }`}
+                    >
+                      <span>{time.icon}</span>
+                      {time.name}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* 分类筛选 */}
+              <div>
+                <label className="text-sm font-medium text-slate-700 flex items-center gap-2 mb-3">
+                  <Tag className="w-4 h-4 text-emerald-500" />
+                  内容分类
+                </label>
+                <div className="flex flex-wrap gap-2">
+                  {categories.map((cat) => (
+                    <button
+                      key={cat.id}
+                      onClick={() => {
+                        setSelectedCategories(prev =>
+                          prev.includes(cat.id)
+                            ? prev.filter(id => id !== cat.id)
+                            : [...prev, cat.id]
+                        )
+                      }}
+                      className={`flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-medium transition-all ${
+                        selectedCategories.includes(cat.id)
+                          ? `${cat.color} border-2 border-current`
+                          : 'bg-slate-50 border-2 border-transparent text-slate-600 hover:bg-slate-100'
+                      }`}
+                    >
+                      <span>{cat.icon}</span>
+                      {cat.name}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* 排序方式 */}
+              <div>
+                <label className="text-sm font-medium text-slate-700 flex items-center gap-2 mb-3">
+                  <ArrowUpDown className="w-4 h-4 text-violet-500" />
+                  排序方式
+                </label>
+                <div className="flex gap-2">
+                  {[
+                    { id: 'hot', name: '热度优先', icon: '🔥', desc: '按热度分数排序' },
+                    { id: 'time', name: '最新优先', icon: '⏱️', desc: '按发布时间排序' },
+                    { id: 'relevance', name: '相关度优先', icon: '🎯', desc: '按搜索匹配度排序' },
+                  ].map((sort) => (
+                    <button
+                      key={sort.id}
+                      onClick={() => setSortBy(sort.id as any)}
+                      className={`flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-medium transition-colors ${
+                        sortBy === sort.id
+                          ? 'bg-violet-50 border border-violet-200 text-violet-700'
+                          : 'bg-slate-50 border border-slate-200 text-slate-600 hover:bg-slate-100'
+                      }`}
+                      title={sort.desc}
+                    >
+                      <span>{sort.icon}</span>
+                      {sort.name}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* 操作按钮 */}
+              <div className="flex items-center justify-between pt-4 border-t border-slate-100">
+                <button
+                  onClick={() => {
+                    setMinHeatScore(0)
+                    setMaxHeatScore(100)
+                    setTimeRange('all')
+                    setSelectedCategories([])
+                    setSortBy('hot')
+                  }}
+                  className="text-sm text-slate-500 hover:text-slate-700 flex items-center gap-1"
+                >
+                  <X className="w-4 h-4" />
+                  重置筛选
+                </button>
+                <button
+                  onClick={() => setShowAdvancedFilters(false)}
+                  className="px-6 py-2 rounded-xl bg-violet-500 text-white text-sm font-medium hover:bg-violet-600 transition-colors"
+                >
+                  应用筛选
+                </button>
+              </div>
+            </div>
+          )}
         </div>
 
-        {/* 统计 */}
-        <div className="flex items-center gap-4 text-sm">
+        {/* 统计与快捷标签 */}
+        <div className="flex flex-wrap items-center gap-4 text-sm">
           <span className="text-slate-500">
             共 <span className="font-semibold text-slate-900">{filteredNews.length}</span> 条热点
           </span>
@@ -452,6 +701,45 @@ export default function HotspotsPage() {
           <span className="text-slate-500">
             高热 <span className="font-semibold text-orange-500">{filteredNews.filter(n => n.hotScore >= 80).length}</span> 条
           </span>
+          <span className="text-slate-300">|</span>
+          <span className="text-slate-500">
+            平均热度 <span className="font-semibold text-blue-500">
+              {filteredNews.length > 0 ? Math.round(filteredNews.reduce((acc, n) => acc + n.hotScore, 0) / filteredNews.length) : 0}
+            </span> 分
+          </span>
+          
+          {/* 活跃筛选标签 */}
+          <div className="flex items-center gap-2 ml-auto">
+            {minHeatScore > 0 && (
+              <span className="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-orange-50 text-orange-700 text-xs">
+                热度 ≥ {minHeatScore}
+                <button onClick={() => setMinHeatScore(0)}><X className="w-3 h-3" /></button>
+              </span>
+            )}
+            {maxHeatScore < 100 && (
+              <span className="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-orange-50 text-orange-700 text-xs">
+                热度 ≤ {maxHeatScore}
+                <button onClick={() => setMaxHeatScore(100)}><X className="w-3 h-3" /></button>
+              </span>
+            )}
+            {timeRange !== 'all' && (
+              <span className="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-blue-50 text-blue-700 text-xs">
+                {timeRange === '1h' ? '1小时内' : timeRange === '6h' ? '6小时内' : timeRange === '24h' ? '24小时内' : '7天内'}
+                <button onClick={() => setTimeRange('all')}><X className="w-3 h-3" /></button>
+              </span>
+            )}
+            {selectedCategories.map(catId => {
+              const cat = categories.find(c => c.id === catId)
+              return (
+                <span key={catId} className={`inline-flex items-center gap-1 px-3 py-1 rounded-full text-xs ${cat?.color || 'bg-slate-100'}`}>
+                  {cat?.name}
+                  <button onClick={() => setSelectedCategories(prev => prev.filter(id => id !== catId))}>
+                    <X className="w-3 h-3" />
+                  </button>
+                </span>
+              )
+            })}
+          </div>
         </div>
 
         {/* 内容区 */}
@@ -462,55 +750,227 @@ export default function HotspotsPage() {
         ) : filteredNews.length === 0 ? (
           <div className="text-center py-16 bg-white rounded-2xl border border-slate-200">
             <Newspaper className="w-12 h-12 text-slate-300 mx-auto mb-4" />
-            <p className="text-slate-500 font-medium">暂无热点</p>
-            <p className="text-sm text-slate-400 mt-1">点击刷新获取最新热点</p>
+            <p className="text-slate-500 font-medium">暂无符合条件的热点</p>
+            <p className="text-sm text-slate-400 mt-1">尝试调整筛选条件或刷新获取最新热点</p>
           </div>
         ) : (
           <div className={`grid gap-4 ${viewMode === 'grid' ? 'grid-cols-1 md:grid-cols-2 lg:grid-cols-3' : 'grid-cols-1'}`}>
             {filteredNews.map((news, index) => {
               const isHot = news.hotScore >= 80
+              const isSuperHot = news.hotScore >= 90
+              const heatLevel = news.hotScore >= 90 ? 'super' : news.hotScore >= 70 ? 'high' : news.hotScore >= 40 ? 'medium' : 'low'
               
+              // 模拟关键词标签（实际可从后端获取）
+              const mockTags = [
+                { name: '热门', color: 'bg-red-100 text-red-700' },
+                { name: news.sourceName, color: 'bg-slate-100 text-slate-600' },
+              ].slice(0, isHot ? 2 : 1)
+              
+              // 列表视图渲染
+              if (viewMode === 'list') {
+                return (
+                  <div
+                    key={news.id}
+                    className="group relative bg-white rounded-2xl border border-slate-200 hover:border-violet-300 hover:shadow-lg transition-all duration-300 overflow-hidden"
+                  >
+                    <div className="flex items-stretch">
+                      {/* 热度指示条 - 左侧 */}
+                      <div className={`w-1.5 ${
+                        isSuperHot ? 'bg-gradient-to-b from-red-500 via-orange-500 to-yellow-500' :
+                        isHot ? 'bg-gradient-to-b from-orange-500 to-red-500' :
+                        heatLevel === 'medium' ? 'bg-gradient-to-b from-yellow-400 to-orange-400' :
+                        'bg-slate-300'
+                      }`} />
+                      
+                      <div className="flex-1 p-4 flex items-center gap-4">
+                        {/* 排名序号 */}
+                        <div className="flex-shrink-0 w-10 h-10 rounded-xl bg-slate-50 flex items-center justify-center">
+                          <span className={`text-lg font-bold ${
+                            index < 3 ? 'text-orange-500' : 'text-slate-400'
+                          }`}>{index + 1}</span>
+                        </div>
+                        
+                        {/* 内容区 */}
+                        <div className="flex-1 min-w-0">
+                          <div className="flex items-center gap-2 mb-1">
+                            <span className="text-base">{news.sourceLogo}</span>
+                            <span className="text-sm text-slate-500">{news.sourceName}</span>
+                            <span className="text-slate-300">·</span>
+                            <span className="text-xs text-slate-400">{news.publishedAt}</span>
+                            
+                            {/* 标签 */}
+                            <div className="hidden sm:flex items-center gap-1 ml-2">
+                              {mockTags.map((tag, idx) => (
+                                <span key={idx} className={`px-2 py-0.5 rounded text-xs font-medium ${tag.color}`}>
+                                  {tag.name}
+                                </span>
+                              ))}
+                            </div>
+                          </div>
+                          
+                          <h3 className="font-medium text-slate-900 truncate group-hover:text-violet-600 transition-colors">
+                            {news.title}
+                          </h3>
+                        </div>
+                        
+                        {/* 热度分数 */}
+                        <div className="hidden md:flex flex-col items-end gap-1">
+                          <div className="flex items-center gap-1">
+                            <Flame className={`w-4 h-4 ${
+                              heatLevel === 'super' ? 'text-red-500' :
+                              heatLevel === 'high' ? 'text-orange-500' :
+                              heatLevel === 'medium' ? 'text-yellow-500' :
+                              'text-slate-400'
+                            }`} />
+                            <span className={`text-lg font-bold ${
+                              heatLevel === 'super' ? 'text-red-600' :
+                              heatLevel === 'high' ? 'text-orange-600' :
+                              heatLevel === 'medium' ? 'text-yellow-600' :
+                              'text-slate-500'
+                            }`}>{news.hotScore}</span>
+                          </div>
+                          <span className="text-xs text-slate-400">热度</span>
+                        </div>
+                        
+                        {/* 操作按钮 */}
+                        <div className="flex items-center gap-2">
+                          <button
+                            onClick={() => openCreateModal(news)}
+                            className={`hidden sm:flex items-center gap-2 px-4 py-2 rounded-xl text-white text-sm font-medium transition-all ${
+                              isHot 
+                                ? 'bg-gradient-to-r from-orange-500 to-red-500 hover:from-orange-600 hover:to-red-600' 
+                                : 'bg-gradient-to-r from-violet-500 to-purple-600 hover:from-violet-600 hover:to-purple-700'
+                            }`}
+                          >
+                            <Sparkles className="w-4 h-4" />
+                            创作
+                          </button>
+                          <button
+                            onClick={() => handleGenerateOutline(news)}
+                            className="p-2 rounded-xl bg-slate-100 text-slate-600 hover:bg-slate-200 transition-colors"
+                            title="生成大纲"
+                          >
+                            <Wand2 className="w-4 h-4" />
+                          </button>
+                          <a
+                            href={news.url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="p-2 rounded-xl bg-slate-100 text-slate-500 hover:bg-slate-200 transition-colors"
+                          >
+                            <ExternalLink className="w-4 h-4" />
+                          </a>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                )
+              }
+              
+              // 网格视图渲染
               return (
                 <div
                   key={news.id}
-                  className="group bg-white rounded-2xl border border-slate-200 hover:border-violet-200 hover:shadow-lg transition-all overflow-hidden"
+                  className="group relative bg-white rounded-2xl border border-slate-200 hover:border-violet-300 hover:shadow-xl transition-all duration-300 overflow-hidden"
                 >
-                  <div className={`h-1 ${isHot ? 'bg-gradient-to-r from-orange-500 to-red-500' : 'bg-slate-200'}`} />
+                  {/* 热度指示条 */}
+                  <div className={`h-1.5 ${
+                    isSuperHot ? 'bg-gradient-to-r from-red-500 via-orange-500 to-yellow-500' :
+                    isHot ? 'bg-gradient-to-r from-orange-500 to-red-500' :
+                    heatLevel === 'medium' ? 'bg-gradient-to-r from-yellow-400 to-orange-400' :
+                    'bg-gradient-to-r from-slate-300 to-slate-400'
+                  }`} />
                   
-                  <div className="p-4">
+                  {/* 超高热度徽章 */}
+                  {isSuperHot && (
+                    <div className="absolute top-3 right-3 z-10">
+                      <span className="flex items-center gap-1 px-2 py-1 rounded-full bg-gradient-to-r from-red-500 to-orange-500 text-white text-xs font-bold shadow-lg animate-pulse">
+                        <Zap className="w-3 h-3" />
+                        爆
+                      </span>
+                    </div>
+                  )}
+                  
+                  <div className="p-5">
+                    {/* 头部：来源 + 时间 + 热度 */}
                     <div className="flex items-center justify-between mb-3">
                       <div className="flex items-center gap-2">
                         <span className="text-lg">{news.sourceLogo}</span>
-                        <span className="text-sm text-slate-500">{news.sourceName}</span>
-                      </div>
-                      <div className="flex items-center gap-2">
+                        <span className="text-sm font-medium text-slate-600">{news.sourceName}</span>
+                        <span className="text-slate-300">·</span>
                         <span className="text-xs text-slate-400">{news.publishedAt}</span>
-                        {isHot && (
-                          <span className="flex items-center gap-1 px-2 py-0.5 rounded-full bg-orange-50 text-orange-600 text-xs font-medium">
-                            <Flame className="w-3 h-3" />
-                            {news.hotScore}
-                          </span>
-                        )}
                       </div>
                     </div>
 
-                    <h3 className="font-medium text-slate-900 mb-2 line-clamp-2 group-hover:text-violet-600 transition-colors">
+                    {/* 标题 */}
+                    <h3 className="font-semibold text-slate-900 mb-2 line-clamp-2 group-hover:text-violet-600 transition-colors text-base leading-relaxed">
                       {news.title}
                     </h3>
 
-                    <p className="text-sm text-slate-500 mb-4 line-clamp-2">{news.summary}</p>
+                    {/* 摘要 */}
+                    <p className="text-sm text-slate-500 mb-3 line-clamp-2 leading-relaxed">{news.summary}</p>
 
+                    {/* 关键词标签 */}
+                    <div className="flex flex-wrap gap-1.5 mb-4">
+                      {mockTags.map((tag, idx) => (
+                        <span key={idx} className={`px-2 py-0.5 rounded-md text-xs font-medium ${tag.color}`}>
+                          {tag.name}
+                        </span>
+                      ))}
+                      <span className={`px-2 py-0.5 rounded-md text-xs font-medium ${
+                        heatLevel === 'super' ? 'bg-red-100 text-red-700' :
+                        heatLevel === 'high' ? 'bg-orange-100 text-orange-700' :
+                        heatLevel === 'medium' ? 'bg-yellow-100 text-yellow-700' :
+                        'bg-slate-100 text-slate-600'
+                      }`}>
+                        <Flame className="w-3 h-3 inline mr-1" />
+                        {news.hotScore}°
+                      </span>
+                    </div>
+
+                    {/* 热度趋势条 */}
+                    <div className="mb-4">
+                      <div className="flex items-center justify-between text-xs mb-1">
+                        <span className="text-slate-400">热度指数</span>
+                        <span className={`font-medium ${
+                          heatLevel === 'super' ? 'text-red-600' :
+                          heatLevel === 'high' ? 'text-orange-600' :
+                          heatLevel === 'medium' ? 'text-yellow-600' :
+                          'text-slate-500'
+                        }`}>
+                          {heatLevel === 'super' ? '🔥 极高' : heatLevel === 'high' ? '🔥 高' : heatLevel === 'medium' ? '⚡ 中' : '📊 低'}
+                        </span>
+                      </div>
+                      <div className="h-2 bg-slate-100 rounded-full overflow-hidden">
+                        <div 
+                          className={`h-full rounded-full transition-all duration-1000 ${
+                            heatLevel === 'super' ? 'bg-gradient-to-r from-red-500 to-orange-500 w-full' :
+                            heatLevel === 'high' ? 'bg-gradient-to-r from-orange-400 to-red-400' :
+                            heatLevel === 'medium' ? 'bg-gradient-to-r from-yellow-400 to-orange-300' :
+                            'bg-slate-300'
+                          }`}
+                          style={{ width: `${news.hotScore}%` }}
+                        />
+                      </div>
+                    </div>
+
+                    {/* 操作按钮组 */}
                     <div className="flex gap-2">
                       <button
                         onClick={() => openCreateModal(news)}
-                        className="flex-1 flex items-center justify-center gap-2 px-3 py-2.5 rounded-xl bg-gradient-to-r from-violet-500 to-purple-600 text-white text-sm font-medium hover:opacity-90 transition-opacity"
+                        className={`flex-1 flex items-center justify-center gap-2 px-3 py-2.5 rounded-xl text-white text-sm font-medium transition-all ${
+                          isHot 
+                            ? 'bg-gradient-to-r from-orange-500 to-red-500 hover:from-orange-600 hover:to-red-600 shadow-lg shadow-orange-200' 
+                            : 'bg-gradient-to-r from-violet-500 to-purple-600 hover:from-violet-600 hover:to-purple-700 shadow-lg shadow-violet-200'
+                        }`}
                       >
                         <Sparkles className="w-4 h-4" />
-                        一键创作
+                        {isHot ? '立即创作' : '一键创作'}
                       </button>
                       <button
                         onClick={() => handleGenerateOutline(news)}
                         className="px-3 py-2.5 rounded-xl bg-slate-100 text-slate-700 text-sm font-medium hover:bg-slate-200 transition-colors"
+                        title="生成大纲"
                       >
                         <Wand2 className="w-4 h-4" />
                       </button>

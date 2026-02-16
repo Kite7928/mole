@@ -25,6 +25,11 @@ from ..services.multiplatform_service import multiplatform_publisher
 router = APIRouter()
 
 
+def _ensure_platform_supported(platform_type: PlatformType) -> None:
+    if platform_type not in PLATFORM_INFO:
+        raise HTTPException(status_code=400, detail=f"不支持的平台: {platform_type.value}")
+
+
 class PlatformConfigRequest(BaseModel):
     """平台配置请求"""
     platform: str = Field(..., description="平台类型（zhihu/juejin/toutiao）")
@@ -87,6 +92,8 @@ async def get_platform_configs(db: AsyncSession = Depends(get_db)):
         
         config_list = []
         for config in configs:
+            if config.platform not in PLATFORM_INFO:
+                continue
             config_list.append({
                 "id": config.id,
                 "platform": config.platform.value,
@@ -120,6 +127,7 @@ async def get_platform_config(platform: str, db: AsyncSession = Depends(get_db))
     """
     try:
         platform_type = PlatformType(platform)
+        _ensure_platform_supported(platform_type)
         
         query = select(PlatformConfig).where(PlatformConfig.platform == platform_type)
         result = await db.execute(query)
@@ -166,6 +174,7 @@ async def save_platform_config(
     """
     try:
         platform_type = PlatformType(request.platform)
+        _ensure_platform_supported(platform_type)
         
         # 查询现有配置
         query = select(PlatformConfig).where(PlatformConfig.platform == platform_type)
@@ -232,6 +241,7 @@ async def delete_platform_config(platform: str, db: AsyncSession = Depends(get_d
     """
     try:
         platform_type = PlatformType(platform)
+        _ensure_platform_supported(platform_type)
         
         query = select(PlatformConfig).where(PlatformConfig.platform == platform_type)
         result = await db.execute(query)
@@ -297,6 +307,7 @@ async def publish_to_platforms(
         for platform_str in request.platforms:
             try:
                 platform_type = PlatformType(platform_str)
+                _ensure_platform_supported(platform_type)
                 platform_types.append(platform_type)
             except ValueError:
                 raise HTTPException(status_code=400, detail=f"不支持的平台: {platform_str}")
@@ -537,6 +548,7 @@ async def sync_platform_stats(platform: str, db: AsyncSession = Depends(get_db))
     """
     try:
         platform_type = PlatformType(platform)
+        _ensure_platform_supported(platform_type)
         result = await multiplatform_publisher.sync_stats_for_platform(platform_type, db)
         return result
     except ValueError:

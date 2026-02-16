@@ -161,6 +161,7 @@ class WeChatPublishService:
 
             import json
             import os
+            from pathlib import Path
             
             # 检查文件是否存在
             if not os.path.exists(file_path):
@@ -171,7 +172,13 @@ class WeChatPublishService:
             if file_size > 10 * 1024 * 1024:
                 raise ValueError(f"文件过大: {file_size}字节，微信限制10MB")
             
-            logger.info(f"上传永久素材: {file_path}, 大小: {file_size}字节, 类型: {media_type}")
+            # 检查文件类型
+            file_ext = Path(file_path).suffix.lower()
+            valid_extensions = ['.jpg', '.jpeg', '.png', '.gif', '.bmp']
+            if file_ext not in valid_extensions:
+                logger.warning(f"文件扩展名可能不符合微信要求: {file_ext}")
+            
+            logger.info(f"上传永久素材: {file_path}, 大小: {file_size}字节, 类型: {media_type}, 扩展名: {file_ext}")
             
             with open(file_path, 'rb') as f:
                 files = {"media": f}
@@ -182,24 +189,34 @@ class WeChatPublishService:
                 response = await self.http_client.post(url, files=files)
             
             # 记录响应状态
-            logger.info(f"微信API响应状态: {response.status_code}")
+            logger.info(f"微信素材上传API响应状态: {response.status_code}")
             
             # 尝试解析错误信息
             if response.status_code != 200:
                 error_text = response.text
-                logger.error(f"微信API返回错误: {response.status_code}, 响应: {error_text}")
-                raise ValueError(f"微信API错误 {response.status_code}: {error_text}")
+                logger.error(f"微信素材上传API返回错误: {response.status_code}, 响应: {error_text}")
+                raise ValueError(f"微信素材上传API错误 {response.status_code}: {error_text}")
             
             data = response.json()
-            logger.info(f"微信API响应数据: {data}")
+            logger.info(f"微信素材上传API响应数据: {data}")
 
             if "media_id" not in data:
                 errcode = data.get('errcode', 'unknown')
                 errmsg = data.get('errmsg', '未知错误')
+                logger.error(f"微信素材上传失败: 错误码={errcode}, 消息={errmsg}")
                 raise ValueError(f"上传永久素材失败: 错误码={errcode}, 消息={errmsg}")
+            
+            # 验证返回的 media_id
+            media_id = data["media_id"]
+            if not isinstance(media_id, str) or len(media_id) < 10:
+                logger.error(f"微信返回的 media_id 格式异常: {media_id}")
+                raise ValueError(f"微信返回的 media_id 格式异常: {media_id}")
+            
+            logger.info(f"永久素材上传成功: media_id={media_id[:20]}...")
+            return media_id
 
-            return data["media_id"]
-
+        except ValueError:
+            raise
         except Exception as e:
             logger.error(f"上传永久素材失败: {str(e)}")
             logger.error(f"文件路径: {file_path}, 媒体类型: {media_type}")
@@ -270,9 +287,13 @@ class WeChatPublishService:
             
             logger.info(f"开始创建微信草稿: {title}")
             logger.info(f"草稿URL: {url}")
-            logger.info(f"封面图media_id: {cover_media_id}")
+            logger.info(f"封面图media_id: {cover_media_id} (长度: {len(cover_media_id)})")
             logger.info(f"内容长度: {len(content)} 字符")
-            logger.info(f"标题长度: {len(title)} 字符, 内容: {repr(title)}")
+            logger.info(f"标题长度: {len(title)} 字符, 作者: {author}")
+            
+            # 验证封面图 media_id 格式
+            if not cover_media_id or len(cover_media_id) < 10:
+                raise ValueError(f"封面图 media_id 无效: '{cover_media_id}'")
 
             # 使用与成功脚本相同的编码方式
             import json

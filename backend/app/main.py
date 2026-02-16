@@ -12,7 +12,7 @@ from .core.config import settings
 from .core.logger import logger
 from .core.database import init_db, close_db
 from .models import *  # 导入所有模型以注册到 Base.metadata
-from .api import articles, news, unified_ai, wechat, config, health, hotspots, templates, charts, creator, ai_streaming, publish, multiplatform, unified_ai_advanced, preview, rss_sources, search, image_providers, article_images, analytics, content_strategy, ai_enhance, publish_queue, observability
+from .api import articles, news, unified_ai, wechat, config, health, hotspots, templates, charts, creator, ai_streaming, publish, multiplatform, unified_ai_advanced, preview, rss_sources, search, image_providers, article_images, analytics, content_strategy, ai_enhance, publish_queue, observability, commercial_growth
 from .api.unified_ai import providers_alias_router
 from .services.unified_ai_service import (
     unified_ai_service,
@@ -205,6 +205,7 @@ app.include_router(content_strategy.router, prefix="/api/content-strategy", tags
 app.include_router(ai_enhance.router, prefix="/api/ai-enhance", tags=["AI增强"])
 app.include_router(publish_queue.router, prefix="/api/publish-queue", tags=["发布队列"])
 app.include_router(observability.router, prefix="/api/observability", tags=["可观测性"])
+app.include_router(commercial_growth.router, prefix="/api/commercial-growth", tags=["商业化增长"])
 
 # 挂载静态文件服务（用于提供上传的图片）
 uploads_dir = Path(settings.UPLOAD_DIR)

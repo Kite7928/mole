@@ -25,14 +25,19 @@ import {
   generateContent,
   createArticle,
   updateArticle,
+  getArticle,
+  generateArticleImages,
   publishToWechat,
+  checkPublishCompliance,
   scoreTitle,
   checkSensitiveContent,
+  type PublishComplianceResult,
   type TitleScoreResponse,
   type SensitiveWordMatch,
 } from '@/lib/api'
 import { API_URL } from '@/lib/api'
 import RichEditor from '@/components/rich-editor'
+import { trackEvent } from '@/lib/analytics'
 
 
 interface TitleOption {
@@ -69,6 +74,8 @@ interface PrePublishCheckResult {
 
 type QualityCheckStatus = 'unchecked' | 'pass' | 'warning' | 'blocked'
 
+const MISSING_IMAGE_WARNING = '正文暂未包含配图，建议添加至少1张配图提升阅读完成率'
+
 export default function ArticleCreate() {
   const [step, setStep] = useState<'input' | 'titles' | 'preview'>('input')
   const [isEditMode, setIsEditMode] = useState(false)
@@ -94,6 +101,8 @@ export default function ArticleCreate() {
   const [activeTitleScore, setActiveTitleScore] = useState<TitleScoreResponse | null>(null)
   const [isQualityChecking, setIsQualityChecking] = useState(false)
   const [qualityCheck, setQualityCheck] = useState<PrePublishCheckResult | null>(null)
+  const [autoGenerateInlineImages, setAutoGenerateInlineImages] = useState(true)
+  const [isAutoGeneratingImages, setIsAutoGeneratingImages] = useState(false)
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search)
@@ -310,6 +319,165 @@ export default function ArticleCreate() {
       .trim()
   }
 
+  const hasInlineImage = (content: string) => /<img\s+[^>]*src=|!\[[^\]]*\]\([^\)]+\)/i.test(content)
+
+  const getErrorMessage = (error: unknown, fallback = '未知错误') => {
+    if (error instanceof Error && error.message) {
+      return error.message
+    }
+    if (typeof error === 'string' && error.trim()) {
+      return error
+    }
+    return fallback
+  }
+
+  const buildTrackingPayload = (
+    overrides: {
+      articleId?: number
+      title?: string
+      summary?: string
+      content?: string
+    } = {}
+  ) => {
+    const currentTitle = overrides.title ?? generatedContent?.title ?? ''
+    const currentSummary = overrides.summary ?? generatedContent?.summary ?? ''
+    const currentContent = overrides.content ?? editingContent ?? ''
+    const articleId = overrides.articleId ?? editArticleId ?? undefined
+
+    return {
+      article_id: articleId,
+      title_length: currentTitle.trim().length,
+      summary_length: currentSummary.trim().length,
+      content_length: toPlainText(currentContent).length,
+      has_inline_image: hasInlineImage(currentContent),
+      auto_generate_inline_images: autoGenerateInlineImages,
+      generate_cover_image: generateCoverImage,
+      is_edit_mode: isEditMode,
+      topic_length: topic.trim().length,
+      ai_model: aiModel,
+      writing_style: writingStyle,
+    }
+  }
+
+  const emitTrackingEvent = (
+    eventName: string,
+    payload: Record<string, unknown> = {},
+    overrides: {
+      articleId?: number
+      title?: string
+      summary?: string
+      content?: string
+    } = {}
+  ) => {
+    const articleId = overrides.articleId ?? editArticleId ?? undefined
+    void trackEvent({
+      event_name: eventName,
+      article_id: articleId,
+      payload: {
+        ...buildTrackingPayload(overrides),
+        ...payload,
+      },
+    })
+  }
+
+  const resolveAdaptiveMaxImages = (content: string) => {
+    const plainTextLength = toPlainText(content).length
+    if (plainTextLength < 1200) {
+      return 3
+    }
+    if (plainTextLength < 2200) {
+      return 4
+    }
+    if (plainTextLength < 3400) {
+      return 5
+    }
+    if (plainTextLength < 4800) {
+      return 6
+    }
+    return 7
+  }
+
+  const buildComplianceGateMessage = (result: PublishComplianceResult) => {
+    const blocks = result.blocking_issues.map((item) => `- ${item}`).join('\n')
+    const required = result.required_qualifications.length > 0
+      ? `\n需补充资质：\n${result.required_qualifications.map((item) => `- ${item}`).join('\n')}`
+      : ''
+    const warningText = result.warnings.length > 0
+      ? `\n预警信息：\n${result.warnings.map((item) => `- ${item}`).join('\n')}`
+      : ''
+    return `发布前资质闸门已拦截：\n${blocks}${required}${warningText}`
+  }
+
+  const autoGenerateImagesForArticle = async (articleId: number, fallbackContent: string) => {
+    setIsAutoGeneratingImages(true)
+    const adaptiveMaxImages = resolveAdaptiveMaxImages(fallbackContent)
+    try {
+      const imageResult = await generateArticleImages(articleId, {
+        style: 'realistic',
+        max_images: adaptiveMaxImages,
+        language: 'zh',
+        auto_insert: true,
+      })
+
+      const successCount = imageResult?.success_count ?? 0
+
+      if (!imageResult?.success || successCount <= 0) {
+        throw new Error(imageResult?.error || '未生成有效配图')
+      }
+
+      const latestArticle = await getArticle(articleId)
+      const latestContent = (typeof latestArticle?.content === 'string' && latestArticle.content.trim())
+        ? latestArticle.content
+        : fallbackContent
+      const contentBackfilled = latestContent !== fallbackContent
+
+      handleContentChange(latestContent)
+
+      if (latestArticle?.cover_image_url) {
+        setCoverImageUrl(latestArticle.cover_image_url)
+      }
+
+      setQualityCheck((prev) => {
+        if (!prev) return prev
+        return {
+          ...prev,
+          formatWarnings: prev.formatWarnings.filter((item) => item !== MISSING_IMAGE_WARNING),
+        }
+      })
+
+      emitTrackingEvent(
+        'autoGenerateImagesForArticle_success',
+        {
+          generated_count: successCount,
+          requested_max_images: adaptiveMaxImages,
+          content_backfilled: contentBackfilled,
+          has_cover_image: Boolean(latestArticle?.cover_image_url),
+        },
+        {
+          articleId,
+          content: latestContent,
+        }
+      )
+
+      return latestContent
+    } catch (error: unknown) {
+      emitTrackingEvent(
+        'autoGenerateImagesForArticle_failure',
+        {
+          requested_max_images: adaptiveMaxImages,
+          error_message: getErrorMessage(error, '未生成有效配图'),
+        },
+        {
+          articleId,
+          content: fallbackContent,
+        }
+      )
+      throw error
+    } finally {
+      setIsAutoGeneratingImages(false)
+    }
+  }
+
   const analyzeContentFormat = (title: string, summary: string, content: string) => {
     const warnings: string[] = []
     const blocking: string[] = []
@@ -351,9 +519,9 @@ export default function ArticleCreate() {
       warnings.push('段落层次偏少，建议拆分为至少3个段落')
     }
 
-    const hasImage = /<img\s+[^>]*src=|!\[[^\]]*\]\([^\)]+\)/i.test(content)
+    const hasImage = hasInlineImage(content)
     if (!hasImage) {
-      warnings.push('正文暂未包含配图，建议添加至少1张配图提升阅读完成率')
+      warnings.push(MISSING_IMAGE_WARNING)
     }
 
     return {
@@ -429,14 +597,36 @@ export default function ArticleCreate() {
       return
     }
 
+    const currentTitle = generatedContent.title
+
     setIsScoringTitle(true)
     try {
-      const result = await scoreTitle(generatedContent.title, topic, aiModel)
-      setTitleScores((prev) => ({ ...prev, [generatedContent.title]: result }))
+      const result = await scoreTitle(currentTitle, topic, aiModel)
+      setTitleScores((prev) => ({ ...prev, [currentTitle]: result }))
       setActiveTitleScore(result)
+      emitTrackingEvent(
+        'handleScoreCurrentTitle_success',
+        {
+          score: Math.round(result.score),
+          click_rate: Math.round(result.click_rate),
+        },
+        {
+          title: currentTitle,
+        }
+      )
       alert('标题评分完成')
-    } catch (error: any) {
-      alert(error?.message || '标题评分失败')
+    } catch (error: unknown) {
+      const errorMessage = getErrorMessage(error, '标题评分失败')
+      emitTrackingEvent(
+        'handleScoreCurrentTitle_failure',
+        {
+          error_message: errorMessage,
+        },
+        {
+          title: currentTitle,
+        }
+      )
+      alert(errorMessage)
     } finally {
       setIsScoringTitle(false)
     }
@@ -578,6 +768,21 @@ export default function ArticleCreate() {
 
       setQualityCheck(checkResult)
       setActiveTitleScore(currentTitleScore)
+      emitTrackingEvent(
+        'runPrePublishCheck_completed',
+        {
+          pass: checkResult.pass,
+          blocking_issue_count: checkResult.blockingIssues.length,
+          warning_count: checkResult.formatWarnings.length,
+          sensitive_count: checkResult.sensitiveCount,
+          has_sensitive: checkResult.hasSensitive,
+        },
+        {
+          title: latestTitle,
+          summary: latestSummary,
+          content: latestContent,
+        }
+      )
       return checkResult
     } finally {
       setIsQualityChecking(false)
@@ -761,6 +966,30 @@ export default function ArticleCreate() {
     }
   }
 
+  const handleAutoGenerateImages = async () => {
+    if (!generatedContent) {
+      alert('请先生成正文内容')
+      return
+    }
+
+    if (hasInlineImage(editingContent)) {
+      alert('正文已包含配图，无需自动生成')
+      return
+    }
+
+    setIsSaving(true)
+    try {
+      const articleId = await persistDraft(true, editingContent)
+      await autoGenerateImagesForArticle(articleId, editingContent)
+      await runPrePublishCheck()
+      alert('自动配图完成，已自动重新质检')
+    } catch (error: any) {
+      alert(`自动配图失败: ${error?.message || '未知错误'}`)
+    } finally {
+      setIsSaving(false)
+    }
+  }
+
   const handlePublish = async () => {
     if (!confirm('确定要发布到微信公众号吗？')) return
     if (!generatedContent) {
@@ -768,19 +997,37 @@ export default function ArticleCreate() {
       return
     }
 
+    emitTrackingEvent('handlePublish_attempt', {
+      has_quality_check: Boolean(qualityCheck),
+      quality_check_status: resolveQualityCheckStatus(qualityCheck),
+    })
+
     setIsSaving(true)
     try {
       const checkResult = await runPrePublishCheck()
       if (checkResult.blockingIssues.length > 0) {
+        emitTrackingEvent('handlePublish_interrupted', {
+          interrupt_reason: 'blocking_issues',
+          blocking_issue_count: checkResult.blockingIssues.length,
+        })
         alert(`发布前质检未通过：\n${checkResult.blockingIssues.map((item) => `- ${item}`).join('\n')}`)
         return
       }
 
-      if (checkResult.formatWarnings.length > 0) {
+      const shouldSkipImageWarning = autoGenerateInlineImages && !hasInlineImage(editingContent)
+      const effectiveWarnings = shouldSkipImageWarning
+        ? checkResult.formatWarnings.filter((item) => item !== MISSING_IMAGE_WARNING)
+        : checkResult.formatWarnings
+
+      if (effectiveWarnings.length > 0) {
         const proceed = confirm(
-          `质检发现以下优化项：\n${checkResult.formatWarnings.map((item) => `- ${item}`).join('\n')}\n\n是否仍要继续发布？`
+          `质检发现以下优化项：\n${effectiveWarnings.map((item) => `- ${item}`).join('\n')}\n\n是否仍要继续发布？`
         )
         if (!proceed) {
+          emitTrackingEvent('handlePublish_interrupted', {
+            interrupt_reason: 'warnings_not_accepted',
+            warning_count: effectiveWarnings.length,
+          })
           return
         }
       }
@@ -789,10 +1036,55 @@ export default function ArticleCreate() {
       if (checkResult.hasSensitive && checkResult.filteredContent) {
         const confirmReplace = confirm(`检测到 ${checkResult.sensitiveCount} 处敏感词，是否自动替换后继续发布？`)
         if (!confirmReplace) {
+          emitTrackingEvent('handlePublish_interrupted', {
+            interrupt_reason: 'sensitive_words_not_replaced',
+            sensitive_count: checkResult.sensitiveCount,
+          })
           return
         }
         contentForPublish = checkResult.filteredContent
         handleContentChange(contentForPublish)
+      }
+
+      const articleId = await persistDraft(true, contentForPublish)
+      let imageDegraded = false
+
+      if (autoGenerateInlineImages && !hasInlineImage(contentForPublish)) {
+        try {
+          contentForPublish = await autoGenerateImagesForArticle(articleId, contentForPublish)
+        } catch (error: unknown) {
+          const errorMessage = getErrorMessage(error, '未知错误')
+          const proceedWithoutImages = confirm(
+            `自动配图失败：${errorMessage}\n\n是否继续发布（不带正文配图）？`
+          )
+          if (!proceedWithoutImages) {
+            emitTrackingEvent(
+              'handlePublish_interrupted',
+              {
+                interrupt_reason: 'image_generation_failed_abort',
+                error_message: errorMessage,
+              },
+              {
+                articleId,
+                content: contentForPublish,
+              }
+            )
+            return
+          }
+
+          imageDegraded = true
+          emitTrackingEvent(
+            'handlePublish_image_degraded',
+            {
+              degrade_reason: 'image_generation_failed_continue',
+              error_message: errorMessage,
+            },
+            {
+              articleId,
+              content: contentForPublish,
+            }
+          )
+        }
       }
 
       const summaryForPublish = sanitizeSummary(
@@ -801,22 +1093,134 @@ export default function ArticleCreate() {
         topic
       )
 
-      const articleId = await persistDraft(true, contentForPublish)
+      let complianceResult: PublishComplianceResult | null = null
+      try {
+        const complianceResponse = await checkPublishCompliance({
+          title: generatedContent.title,
+          content: contentForPublish,
+          summary: summaryForPublish,
+        })
+        complianceResult = complianceResponse?.result || null
+      } catch (error: unknown) {
+        const errorMessage = getErrorMessage(error, '发布前资质检查失败')
+        emitTrackingEvent(
+          'handlePublish_interrupted',
+          {
+            interrupt_reason: 'compliance_gate_check_failed',
+            error_message: errorMessage,
+          },
+          {
+            articleId,
+            summary: summaryForPublish,
+            content: contentForPublish,
+          }
+        )
+        alert(`发布前资质检查失败：${errorMessage}\n\n为避免账号限制，已阻止发布。`)
+        return
+      }
+
+      if (complianceResult) {
+        emitTrackingEvent(
+          'publishCompliance_checked',
+          {
+            risk_level: complianceResult.risk_level,
+            block_publish: complianceResult.block_publish,
+            warning_count: complianceResult.warnings.length,
+            triggered_rule_count: complianceResult.triggered_rules.length,
+          },
+          {
+            articleId,
+            summary: summaryForPublish,
+            content: contentForPublish,
+          }
+        )
+
+        if (complianceResult.block_publish) {
+          emitTrackingEvent(
+            'handlePublish_interrupted',
+            {
+              interrupt_reason: 'compliance_gate_blocked',
+              blocking_issue_count: complianceResult.blocking_issues.length,
+              required_qualification_count: complianceResult.required_qualifications.length,
+            },
+            {
+              articleId,
+              summary: summaryForPublish,
+              content: contentForPublish,
+            }
+          )
+          alert(buildComplianceGateMessage(complianceResult))
+          return
+        }
+
+        if (complianceResult.warnings.length > 0) {
+          const proceedWithWarning = confirm(
+            `资质闸门检测到风险预警：\n${complianceResult.warnings.map((item) => `- ${item}`).join('\n')}\n\n是否继续发布？`
+          )
+          if (!proceedWithWarning) {
+            emitTrackingEvent(
+              'handlePublish_interrupted',
+              {
+                interrupt_reason: 'compliance_gate_warning_rejected',
+                warning_count: complianceResult.warnings.length,
+              },
+              {
+                articleId,
+                summary: summaryForPublish,
+                content: contentForPublish,
+              }
+            )
+            return
+          }
+        }
+      }
+
       const result = await publishToWechat({
         title: generatedContent.title,
         content: contentForPublish,
-        digest: summaryForPublish
+        digest: summaryForPublish,
+        cover_image_url: coverImageUrl
       })
 
       if (!result.success) {
+        emitTrackingEvent(
+          'handlePublish_failure',
+          {
+            failure_stage: 'publish_response',
+            image_degraded: imageDegraded,
+            error_message: '发布响应异常',
+          },
+          {
+            articleId,
+            summary: summaryForPublish,
+            content: contentForPublish,
+          }
+        )
         alert('发布响应异常')
         return
       }
 
       await updateArticle(articleId, { status: 'published', wechat_draft_id: result.draft_id })
+      emitTrackingEvent(
+        'handlePublish_success',
+        {
+          draft_id: result.draft_id,
+          image_degraded: imageDegraded,
+        },
+        {
+          articleId,
+          summary: summaryForPublish,
+          content: contentForPublish,
+        }
+      )
       alert(`发布成功！草稿ID: ${result.draft_id}`)
-    } catch (error: any) {
-      alert(`发布失败: ${error?.message || '未知错误'}`)
+    } catch (error: unknown) {
+      const errorMessage = getErrorMessage(error, '未知错误')
+      emitTrackingEvent('handlePublish_failure', {
+        failure_stage: 'exception',
+        error_message: errorMessage,
+      })
+      alert(`发布失败: ${errorMessage}`)
     } finally {
       setIsSaving(false)
     }
@@ -867,6 +1271,14 @@ export default function ArticleCreate() {
                 >
                   {isQualityChecking ? <Loader2 className="w-4 h-4 animate-spin" /> : <ShieldCheck className="w-4 h-4" />}
                   质检
+                </button>
+                <button
+                  onClick={handleAutoGenerateImages}
+                  disabled={isSaving || isQualityChecking || isAutoGeneratingImages}
+                  className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-violet-50 text-violet-700 text-sm font-medium hover:bg-violet-100 disabled:opacity-50 transition-colors"
+                >
+                  {isAutoGeneratingImages ? <Loader2 className="w-4 h-4 animate-spin" /> : <ImageIcon className="w-4 h-4" />}
+                  {isAutoGeneratingImages ? '配图中...' : '立即自动配图'}
                 </button>
                 <button onClick={handleSaveDraft} disabled={isSaving} className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-slate-100 text-slate-700 text-sm font-medium hover:bg-slate-200 disabled:opacity-50 transition-colors">
                   <Save className="w-4 h-4" />
@@ -1265,6 +1677,27 @@ export default function ArticleCreate() {
                     className="w-full h-32 px-4 py-3 rounded-xl bg-slate-50 border border-slate-200 text-slate-700 text-sm resize-none focus:outline-none focus:border-violet-400 focus:ring-2 focus:ring-violet-100"
                   />
                 </div>
+              </div>
+
+              <div className="mt-4 rounded-xl border border-slate-200 bg-slate-50 px-4 py-3">
+                <label className="flex items-center gap-2 text-sm text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={autoGenerateInlineImages}
+                    onChange={(e) => setAutoGenerateInlineImages(e.target.checked)}
+                    className="w-4 h-4 text-violet-600 rounded border-slate-300"
+                  />
+                  发布前自动补正文配图（无图时）
+                </label>
+                <p className="text-xs text-slate-500 mt-1 pl-6">
+                  发布时自动生成封面和段落配图，并插入到正文中。
+                </p>
+                {isAutoGeneratingImages && (
+                  <p className="text-xs text-violet-600 mt-2 pl-6 flex items-center gap-1.5">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    正在自动生成配图，请稍候...
+                  </p>
+                )}
               </div>
             </div>
 

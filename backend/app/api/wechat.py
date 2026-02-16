@@ -7,6 +7,7 @@ from fastapi import APIRouter, HTTPException, UploadFile, File, Depends
 from pydantic import BaseModel, Field
 from typing import Optional
 from pathlib import Path
+import asyncio
 import shutil
 import re
 import socket
@@ -17,6 +18,7 @@ import httpx
 from ..services.wechat_service import wechat_service
 from ..services.image_generation_service import image_generation_service
 from ..services.markdown_converter import markdown_converter
+from ..services.commercial_growth_service import commercial_growth_service
 from ..core.config import settings
 from ..core.logger import logger
 from ..core.database import get_db
@@ -25,6 +27,10 @@ from sqlalchemy import select
 from ..models.config import AppConfig
 
 router = APIRouter()
+
+
+WECHAT_INLINE_IMAGE_MAX_BYTES = 8 * 1024 * 1024
+WECHAT_INLINE_IMAGE_UPLOAD_RETRIES = 3
 
 
 def _build_access_token_error_detail(error_msg: str) -> tuple[int, dict]:
@@ -65,8 +71,11 @@ class PublishRequest(BaseModel):
     title: str = Field(..., description="文章标题")
     content: str = Field(..., description="文章内容（HTML格式）")
     digest: str = Field(default="", description="摘要")
-    cover_media_id: str = Field(default="", description="封面图media_id")
+    cover_media_id: str = Field(default="", description="封面图media_id（优先使用）")
+    cover_image_url: str = Field(default="", description="封面图URL（当media_id为空时自动上传）")
     author: str = Field(default="拾贝猫", description="作者")
+    declared_qualifications: list[str] = Field(default_factory=list, description="已具备的合规资质标识")
+    skip_compliance_gate: bool = Field(default=False, description="是否跳过发布前资质闸门（仅调试）")
 
 
 def _mask_app_id(app_id: str) -> str:
@@ -107,6 +116,120 @@ async def _convert_markdown_to_wechat_html(markdown_text: str) -> tuple[str, str
         return wechat_service._simple_markdown_to_html(markdown_text), "simple"
 
 
+def _prepare_image_for_wechat_upload(
+    file_path: str,
+    trace_id: str,
+    index: int,
+) -> tuple[str, list[str], dict]:
+    """发布前图片预检：格式/大小检查，必要时转码压缩。"""
+    source_path = Path(file_path)
+    if not source_path.exists():
+        raise ValueError(f"图片文件不存在: {file_path}")
+
+    original_size = source_path.stat().st_size
+    if original_size <= 0:
+        raise ValueError(f"图片文件为空: {file_path}")
+
+    cleanup_paths: list[str] = []
+    report = {
+        "original_size": original_size,
+        "prepared_size": original_size,
+        "source_suffix": source_path.suffix.lower(),
+        "target_suffix": source_path.suffix.lower(),
+        "transcoded": False,
+        "compressed": False,
+        "resized": False,
+    }
+
+    allowed_suffix = {".jpg", ".jpeg", ".png", ".gif"}
+    need_transcode = source_path.suffix.lower() not in allowed_suffix
+    need_compress = original_size > WECHAT_INLINE_IMAGE_MAX_BYTES
+
+    if not need_transcode and not need_compress:
+        return str(source_path), cleanup_paths, report
+
+    try:
+        from PIL import Image
+    except Exception as pil_error:
+        if need_transcode:
+            raise ValueError(f"图片格式不支持且无法转码: {pil_error}")
+        logger.warning(f"[{trace_id}] PIL 不可用，跳过图片压缩(index={index}): {pil_error}")
+        return str(source_path), cleanup_paths, report
+
+    with Image.open(source_path) as source_image:
+        working_image = source_image.convert("RGB") if source_image.mode != "RGB" else source_image.copy()
+
+    if max(working_image.size) > 2400:
+        working_image.thumbnail((2400, 2400))
+        report["resized"] = True
+
+    fd, prepared_path = tempfile.mkstemp(suffix=".jpg")
+    os.close(fd)
+    cleanup_paths.append(prepared_path)
+
+    quality = 88
+    save_options = {"format": "JPEG", "quality": quality, "optimize": True}
+    working_image.save(prepared_path, **save_options)
+
+    prepared_size = Path(prepared_path).stat().st_size
+    while prepared_size > WECHAT_INLINE_IMAGE_MAX_BYTES and quality > 55:
+        quality -= 10
+        save_options["quality"] = quality
+        working_image.save(prepared_path, **save_options)
+        prepared_size = Path(prepared_path).stat().st_size
+        report["compressed"] = True
+
+    if prepared_size > WECHAT_INLINE_IMAGE_MAX_BYTES and max(working_image.size) > 1600:
+        working_image.thumbnail((1600, 1600))
+        save_options["quality"] = min(quality, 70)
+        working_image.save(prepared_path, **save_options)
+        prepared_size = Path(prepared_path).stat().st_size
+        report["compressed"] = True
+        report["resized"] = True
+
+    if prepared_size > WECHAT_INLINE_IMAGE_MAX_BYTES:
+        raise ValueError(
+            f"图片过大，压缩后仍超限: {prepared_size} bytes > {WECHAT_INLINE_IMAGE_MAX_BYTES} bytes"
+        )
+
+    report["prepared_size"] = prepared_size
+    report["target_suffix"] = ".jpg"
+    report["transcoded"] = need_transcode or source_path.suffix.lower() != ".jpg"
+
+    logger.info(
+        f"[{trace_id}] 正文图片预检完成(index={index}): "
+        f"{source_path.name} {original_size} -> {prepared_size} bytes"
+    )
+    return prepared_path, cleanup_paths, report
+
+
+async def _upload_image_with_retry(
+    access_token: str,
+    file_path: str,
+    trace_id: str,
+    index: int,
+    retries: int = WECHAT_INLINE_IMAGE_UPLOAD_RETRIES,
+) -> tuple[str, int]:
+    """上传正文图片，失败自动重试。"""
+    last_error: Exception | None = None
+    for attempt in range(1, retries + 1):
+        try:
+            wechat_url = await wechat_service.upload_article_image(
+                access_token=access_token,
+                file_path=file_path,
+            )
+            return wechat_url, attempt
+        except Exception as upload_error:
+            last_error = upload_error
+            logger.warning(
+                f"[{trace_id}] 正文图片上传失败(index={index}, attempt={attempt}/{retries}): {upload_error}"
+            )
+            if attempt < retries:
+                await asyncio.sleep(0.6 * attempt)
+
+    raise ValueError(f"正文图片上传重试失败: {last_error}")
+
+
 async def _rewrite_html_images_for_wechat(
     html_content: str,
     access_token: str,
@@ -144,6 +267,7 @@ async def _rewrite_html_images_for_wechat(
         logger.info(f"[{trace_id}] 正文图片处理(index={index}): src={src}")
 
         temp_path = None
+        cleanup_paths: list[str] = []
         try:
             # 1) 准备本地文件
             if src.startswith("http://") or src.startswith("https://"):
@@ -160,6 +284,7 @@ async def _rewrite_html_images_for_wechat(
                     with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp_file:
                         tmp_file.write(response.content)
                         temp_path = tmp_file.name
+                        cleanup_paths.append(temp_path)
             else:
                 normalized = src.replace("\\", "/")
                 if normalized.startswith("/uploads/"):
@@ -175,11 +300,26 @@ async def _rewrite_html_images_for_wechat(
             if not temp_path or not Path(temp_path).exists():
                 raise ValueError(f"图片文件不存在: {src}")
 
-            file_size = Path(temp_path).stat().st_size
-            logger.info(f"[{trace_id}] 正文图片上传(index={index}): size={file_size} bytes")
+            upload_path, prepare_cleanup_paths, precheck_report = _prepare_image_for_wechat_upload(
+                file_path=temp_path,
+                trace_id=trace_id,
+                index=index,
+            )
+            cleanup_paths.extend(prepare_cleanup_paths)
+
+            logger.info(
+                f"[{trace_id}] 正文图片上传(index={index}): "
+                f"source_size={precheck_report['original_size']} bytes, "
+                f"upload_size={precheck_report['prepared_size']} bytes"
+            )
 
             # 2) 上传到微信正文图片接口
-            wechat_url = await wechat_service.upload_article_image(access_token=access_token, file_path=temp_path)
+            wechat_url, used_attempts = await _upload_image_with_retry(
+                access_token=access_token,
+                file_path=upload_path,
+                trace_id=trace_id,
+                index=index,
+            )
             img["src"] = wechat_url
             stats["replaced"] += 1
             stats["details"].append({
@@ -187,6 +327,8 @@ async def _rewrite_html_images_for_wechat(
                 "status": "replaced",
                 "src": src,
                 "wechat_url": wechat_url,
+                "attempts": used_attempts,
+                "prepared": precheck_report,
             })
             logger.info(f"[{trace_id}] 正文图片已替换(index={index}): {src} -> {wechat_url}")
         except Exception as image_error:
@@ -199,13 +341,12 @@ async def _rewrite_html_images_for_wechat(
             })
             logger.warning(f"[{trace_id}] 正文图片替换失败(index={index}): src={src}, error={image_error}")
         finally:
-            if temp_path and os.path.exists(temp_path):
-                try:
-                    # 仅清理临时下载文件
-                    if src.startswith("http://") or src.startswith("https://"):
-                        os.remove(temp_path)
-                except Exception:
-                    pass
+            for cleanup_path in set(cleanup_paths):
+                if cleanup_path and os.path.exists(cleanup_path):
+                    try:
+                        os.remove(cleanup_path)
+                    except Exception:
+                        pass
 
     logger.info(
         f"[{trace_id}] 正文图片重写结束: total={stats['total']}, replaced={stats['replaced']}, "
@@ -326,6 +467,134 @@ async def diagnose_wechat_connection(db: AsyncSession = Depends(get_db)):
         return diagnose_result
 
 
+@router.post("/test-cover-upload/{article_id}", response_model=dict)
+async def test_cover_upload(
+    article_id: int,
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    测试文章封面图上传（诊断用）
+    
+    Args:
+        article_id: 文章ID
+    
+    Returns:
+        上传测试结果
+    """
+    try:
+        trace_id = f"covertest-{uuid.uuid4().hex[:8]}"
+        logger.info(f"[{trace_id}] 测试封面图上传，文章ID: {article_id}")
+        
+        # 1. 查询文章
+        from ..models.article import Article
+        query = select(Article).where(Article.id == article_id)
+        result = await db.execute(query)
+        article = result.scalar_one_or_none()
+        
+        if not article:
+            raise HTTPException(status_code=404, detail="文章不存在")
+        
+        if not article.cover_image_url:
+            raise HTTPException(status_code=400, detail="文章没有设置封面图")
+        
+        # 2. 获取微信配置
+        query_config = select(AppConfig).order_by(AppConfig.id.desc())
+        result_config = await db.execute(query_config)
+        config = result_config.scalar_one_or_none()
+        
+        if not config or not config.wechat_app_id or not config.wechat_app_secret:
+            raise HTTPException(status_code=400, detail="未配置微信公众号")
+        
+        # 3. 获取access_token
+        try:
+            access_token = await wechat_service.get_access_token(
+                app_id=config.wechat_app_id,
+                app_secret=config.wechat_app_secret
+            )
+        except ValueError as ve:
+            raise HTTPException(status_code=400, detail=f"获取access_token失败: {ve}")
+        
+        # 4. 准备封面图路径
+        cover_path = article.cover_image_url
+        logger.info(f"[{trace_id}] 原始封面图路径: {cover_path}")
+        
+        # 处理URL或本地路径
+        if cover_path.startswith('http://') or cover_path.startswith('https://'):
+            import httpx
+            import hashlib
+            from pathlib import Path
+            
+            try:
+                async with httpx.AsyncClient() as client:
+                    response = await client.get(cover_path, timeout=30.0)
+                    response.raise_for_status()
+                    
+                    filename = f"cover_test_{hashlib.md5(cover_path.encode()).hexdigest()[:8]}.jpg"
+                    download_dir = Path(settings.UPLOAD_DIR)
+                    download_dir.mkdir(parents=True, exist_ok=True)
+                    cover_path = str(download_dir / filename)
+                    
+                    with open(cover_path, 'wb') as f:
+                        f.write(response.content)
+                    
+                    logger.info(f"[{trace_id}] 封面图下载成功: {cover_path}")
+            except Exception as e:
+                raise HTTPException(status_code=400, detail=f"下载封面图失败: {e}")
+        else:
+            # 处理本地路径
+            if not Path(cover_path).is_absolute():
+                if cover_path.startswith('uploads/'):
+                    project_root = Path(__file__).parent.parent.parent.parent
+                    cover_path = str(project_root / cover_path)
+                else:
+                    cover_path = str(Path(settings.UPLOAD_DIR) / cover_path)
+        
+        # 5. 检查文件
+        path_obj = Path(cover_path)
+        if not path_obj.exists():
+            raise HTTPException(status_code=400, detail=f"封面图文件不存在: {cover_path}")
+        
+        file_size = path_obj.stat().st_size
+        file_ext = path_obj.suffix.lower()
+        
+        # 6. 尝试上传
+        logger.info(f"[{trace_id}] 开始上传封面图: {cover_path}, 大小: {file_size}字节")
+        try:
+            media_id = await wechat_service.upload_permanent_material(
+                access_token=access_token,
+                media_type="thumb",
+                file_path=cover_path,
+                description={"introduction": article.title}
+            )
+            
+            return {
+                "success": True,
+                "message": "封面图上传测试成功",
+                "trace_id": trace_id,
+                "cover_path": str(cover_path),
+                "file_size": file_size,
+                "file_extension": file_ext,
+                "media_id": media_id,
+                "media_id_length": len(media_id),
+            }
+        except ValueError as ve:
+            return {
+                "success": False,
+                "message": f"上传失败: {ve}",
+                "trace_id": trace_id,
+                "cover_path": str(cover_path),
+                "file_size": file_size,
+                "file_extension": file_ext,
+                "error": str(ve),
+            }
+            
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"测试封面图上传失败: {e}")
+        raise HTTPException(status_code=500, detail=f"测试失败: {e}")
+
+
 @router.post("/publish", response_model=dict)
 async def publish_to_wechat(request: PublishRequest, db: AsyncSession = Depends(get_db)):
     """
@@ -354,6 +623,29 @@ async def publish_to_wechat(request: PublishRequest, db: AsyncSession = Depends(
 
         logger.info(f"发布文章到微信，标题: {request.title}")
 
+        compliance_result = commercial_growth_service.check_publish_compliance(
+            title=request.title,
+            content=request.content,
+            summary=request.digest,
+            declared_qualifications=request.declared_qualifications,
+        )
+
+        if settings.PUBLISH_COMPLIANCE_GATE_ENABLED and not request.skip_compliance_gate:
+            if compliance_result["block_publish"]:
+                raise HTTPException(
+                    status_code=400,
+                    detail={
+                        "error": "发布前资质闸门拦截",
+                        "message": "检测到可能需要专项资质的内容，已阻止发布以降低限流/处罚风险。",
+                        "compliance": compliance_result,
+                    }
+                )
+
+            if compliance_result["warnings"]:
+                logger.warning(
+                    f"[{trace_id}] 发布前资质闸门预警: {compliance_result['warnings']}"
+                )
+
         # 获取access_token
         try:
             access_token = await wechat_service.get_access_token(
@@ -367,8 +659,58 @@ async def publish_to_wechat(request: PublishRequest, db: AsyncSession = Depends(
 
         # 创建草稿
         try:
-            # 未提供封面图时直接继续，避免封面上传失败阻断主流程
+            # 处理封面图：优先使用 cover_media_id，否则从 cover_image_url 上传
             cover_media_id = request.cover_media_id or ""
+            
+            # 如果未提供 media_id 但提供了图片URL，尝试自动上传
+            if not cover_media_id and request.cover_image_url:
+                logger.info(f"[{trace_id}] 从封面图URL自动上传: {request.cover_image_url}")
+                try:
+                    cover_path = request.cover_image_url
+                    
+                    # 处理URL或本地路径
+                    if cover_path.startswith('http://') or cover_path.startswith('https://'):
+                        # 下载远程图片
+                        import httpx
+                        import hashlib
+                        
+                        async with httpx.AsyncClient() as client:
+                            img_response = await client.get(cover_path, timeout=30.0)
+                            img_response.raise_for_status()
+                            
+                            filename = f"cover_auto_{hashlib.md5(cover_path.encode()).hexdigest()[:8]}.jpg"
+                            download_dir = Path(settings.UPLOAD_DIR)
+                            download_dir.mkdir(parents=True, exist_ok=True)
+                            cover_path = str(download_dir / filename)
+                            
+                            with open(cover_path, 'wb') as f:
+                                f.write(img_response.content)
+                            
+                            logger.info(f"[{trace_id}] 封面图下载成功: {cover_path}")
+                    else:
+                        # 处理本地路径
+                        if not Path(cover_path).is_absolute():
+                            if cover_path.startswith('uploads/'):
+                                project_root = Path(__file__).parent.parent.parent.parent
+                                cover_path = str(project_root / cover_path)
+                            else:
+                                cover_path = str(Path(settings.UPLOAD_DIR) / cover_path)
+                    
+                    # 检查文件是否存在
+                    if Path(cover_path).exists():
+                        cover_media_id = await wechat_service.upload_permanent_material(
+                            access_token=access_token,
+                            media_type="thumb",
+                            file_path=cover_path,
+                            description={"introduction": request.digest or request.title}
+                        )
+                        logger.info(f"[{trace_id}] 封面图自动上传成功: {cover_media_id}")
+                    else:
+                        logger.warning(f"[{trace_id}] 封面图文件不存在: {cover_path}")
+                except Exception as cover_error:
+                    logger.warning(f"[{trace_id}] 封面图自动上传失败: {cover_error}")
+                    # 封面上传失败不阻断主流程，继续发布（微信会使用默认封面）
+                    cover_media_id = ""
             
             # 转换 Markdown 为 HTML（优先高级转换）
             html_content, format_engine = await _convert_markdown_to_wechat_html(request.content)
@@ -423,6 +765,7 @@ async def publish_to_wechat(request: PublishRequest, db: AsyncSession = Depends(
             "draft_id": draft_id,
             "format_engine": format_engine,
             "image_rewrite": image_stats,
+            "compliance": compliance_result,
             "trace_id": trace_id,
         }
 
@@ -651,6 +994,19 @@ async def publish_article_to_wechat_draft(
                     "error": "封面图上传失败",
                     "message": "微信草稿封面上传失败，已阻止使用默认蓝底封面以避免与文章封面不一致。",
                     "guide": "请检查文章封面图路径/格式（建议 JPG/PNG）并重新发布。",
+                    "trace_id": trace_id,
+                }
+            )
+        
+        # 验证 media_id 格式（微信 media_id 通常是较长的字符串）
+        if not isinstance(cover_media_id, str) or len(cover_media_id) < 10:
+            logger.error(f"[{trace_id}] 封面图 media_id 格式异常: {cover_media_id}")
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "error": "封面图 media_id 无效",
+                    "message": f"上传封面图返回的 media_id 格式不正确: {cover_media_id}",
+                    "guide": "请重新上传封面图或检查图片格式（建议 JPG/PNG，大小不超过10MB）。",
                     "trace_id": trace_id,
                 }
             )

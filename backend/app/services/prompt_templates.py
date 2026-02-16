@@ -95,6 +95,35 @@ class PromptTemplate:
             "tongyi_style": "<photography>"
         }
     }
+
+    @staticmethod
+    def _pick_even_indices(total: int, count: int) -> List[int]:
+        """在 [0, total) 中均匀挑选 count 个索引。"""
+        if total <= 0 or count <= 0:
+            return []
+
+        if count >= total:
+            return list(range(total))
+
+        if count == 1:
+            return [total // 2]
+
+        step = (total - 1) / (count - 1)
+        selected: List[int] = []
+
+        for i in range(count):
+            candidate = round(i * step)
+
+            if selected and candidate <= selected[-1]:
+                candidate = selected[-1] + 1
+
+            max_allowed = total - (count - len(selected))
+            if candidate > max_allowed:
+                candidate = max_allowed
+
+            selected.append(candidate)
+
+        return selected
     
     @classmethod
     def build_cover_prompt(
@@ -128,6 +157,11 @@ class PromptTemplate:
 【画面元素】{', '.join(style_info['keywords'][:3])}
 【质量要求】4K高清，构图精美，色彩和谐，适合作为公众号文章封面
 【尺寸】16:9横幅比例，900x500像素
+【点击导向】优先单一主体（人物/动物/关键物体）中近景特写，主体占画面40%~70%
+【视觉焦点】主体五官或核心细节清晰，背景简洁虚化，避免大面积空景
+【情绪张力】画面要有明确情绪（好奇/惊讶/专注/反差），第一眼就能停留
+【构图偏好】优先真实摄影质感，少用抽象插画和幻想风景
+【避免】纯风景、远景星空、无明确主体、元素过多导致分散注意力
 """
             if summary:
                 base_prompt += f"\n【文章概要】{summary[:100]}\n"
@@ -142,6 +176,11 @@ Style: {style_info['en']}
 Elements: {', '.join(style_info['keywords'])}
 Quality: 4K high definition, exquisite composition, harmonious colors
 Format: 16:9 banner ratio, suitable for WeChat official account cover
+Click-oriented composition: prioritize one clear subject (person/animal/key object) in medium close-up, occupying 40%-70% of frame
+Visual focus: sharp facial/detail focus, simplified blurred background, avoid empty wide scenes
+Emotional hook: convey curiosity, surprise, tension, or strong contrast at first glance
+Preferred style: realistic editorial photography feeling, avoid abstract art and fantasy landscapes
+Avoid: pure landscapes, distant starry panoramas, no-subject compositions, cluttered elements
 """
             if summary:
                 base_prompt += f"\nArticle Summary: {summary[:150]}\n"
@@ -237,6 +276,19 @@ Quality: High definition, clear theme, highly relevant to paragraph content
         import re
         
         suggestions = []
+        paragraph_suggestions: List[Dict[str, Any]] = []
+        paragraph_index = 1
+
+        def add_paragraph_suggestion(title: str, description: str):
+            nonlocal paragraph_index
+            paragraph_suggestions.append({
+                "position": f"paragraph_{paragraph_index}",
+                "type": "paragraph",
+                "title": title,
+                "description": (description or "")[:200],
+                "priority": paragraph_index + 1,
+            })
+            paragraph_index += 1
         
         # 1. 封面图（必须）
         suggestions.append({
@@ -247,32 +299,72 @@ Quality: High definition, clear theme, highly relevant to paragraph content
             "priority": 1
         })
         
-        # 2. 分析段落标题（H2/H3）
-        # 匹配 Markdown 标题
-        heading_pattern = r'^#{2,3}\s+(.+)$'
-        headings = re.findall(heading_pattern, content, re.MULTILINE)
-        
-        for i, heading in enumerate(headings[:max_images-1]):
-            # 提取该段落的内容（到下一个标题为止）
-            heading_pattern_escape = re.escape(heading)
-            section_match = re.search(
-                f'^#{2,3}\s+{heading_pattern_escape}$.*?(?=^#{1,3}\s|\Z)',
-                content,
-                re.MULTILINE | re.DOTALL
-            )
-            
-            section_content = section_match.group(0) if section_match else ""
-            # 移除标题本身
-            section_content = re.sub(f'^#{2,3}\s+{heading_pattern_escape}$', '', section_content, flags=re.MULTILINE).strip()
-            
-            suggestions.append({
-                "position": f"paragraph_{i+1}",
-                "type": "paragraph",
-                "title": heading,
-                "description": section_content[:200],
-                "priority": i + 2
+        # 2. 分析段落标题（H2/H3）并按全文均匀抽样，避免配图集中在开头
+        available_slots = max(0, max_images - 1)
+        if available_slots == 0:
+            return suggestions[:max_images]
+
+        heading_pattern = re.compile(r'^(#{2,3})\s+(.+)$', re.MULTILINE)
+        heading_matches = list(heading_pattern.finditer(content))
+
+        heading_candidates: List[Dict[str, str]] = []
+        for idx, match in enumerate(heading_matches):
+            heading_title = match.group(2).strip()
+            section_start = match.end()
+            section_end = heading_matches[idx + 1].start() if idx + 1 < len(heading_matches) else len(content)
+            section_content = content[section_start:section_end].strip()
+            heading_candidates.append({
+                "title": heading_title,
+                "content": section_content,
             })
-        
+
+        if heading_candidates:
+            pick_count = min(available_slots, len(heading_candidates))
+            picked_indices = cls._pick_even_indices(len(heading_candidates), pick_count)
+            for picked_idx in picked_indices:
+                heading = heading_candidates[picked_idx]
+                add_paragraph_suggestion(heading["title"], heading["content"])
+
+        # 3. 保底正文配图数量（尽量补齐到 2~3 张）
+        # 说明：max_images 含封面，因此正文位上限为 max_images-1。
+        target_paragraph_count = available_slots
+
+        if len(paragraph_suggestions) < target_paragraph_count:
+            content_without_heading = re.sub(r'^#{1,6}\s+.*$', '', content, flags=re.MULTILINE)
+            raw_blocks = [block.strip() for block in re.split(r'\n{2,}', content_without_heading) if block.strip()]
+
+            fallback_blocks: List[str] = []
+            for block in raw_blocks:
+                # 过滤已有图片和过短片段，提升配图相关性
+                if block.startswith('![') or block.startswith('<img'):
+                    continue
+
+                cleaned = re.sub(r'[`>*\-]+', '', block)
+                cleaned = re.sub(r'\s+', ' ', cleaned).strip()
+                if len(cleaned) < 20:
+                    continue
+
+                fallback_blocks.append(cleaned)
+
+            if not fallback_blocks:
+                plain_text = re.sub(r'[#`>*\-\[\]\(\)!]', ' ', content)
+                plain_text = re.sub(r'\s+', ' ', plain_text).strip()
+
+                if plain_text:
+                    chunk_size = 140
+                    for start in range(0, len(plain_text), chunk_size):
+                        chunk = plain_text[start:start + chunk_size].strip()
+                        if len(chunk) >= 20:
+                            fallback_blocks.append(chunk)
+
+            needed = target_paragraph_count - len(paragraph_suggestions)
+            if needed > 0 and fallback_blocks:
+                pick_count = min(needed, len(fallback_blocks))
+                picked_indices = cls._pick_even_indices(len(fallback_blocks), pick_count)
+                for picked_idx in picked_indices:
+                    add_paragraph_suggestion(f"核心段落{paragraph_index}", fallback_blocks[picked_idx])
+
+        suggestions.extend(paragraph_suggestions[:available_slots])
         return suggestions[:max_images]
     
     @classmethod
@@ -282,6 +374,7 @@ Quality: High definition, clear theme, highly relevant to paragraph content
         content: str,
         summary: Optional[str] = None,
         style: ImageStyle = ImageStyle.PROFESSIONAL,
+        max_images: int = 5,
         language: str = "zh",
         provider: str = "tongyi"
     ) -> List[Dict[str, Any]]:
@@ -300,7 +393,7 @@ Quality: High definition, clear theme, highly relevant to paragraph content
             所有配图的 prompts 列表
         """
         # 1. 分析文章结构
-        image_positions = cls.analyze_article_for_images(content)
+        image_positions = cls.analyze_article_for_images(content, max_images=max_images)
         
         prompts = []
         
@@ -381,4 +474,11 @@ def analyze_and_build_prompts(
     except ValueError:
         style_enum = ImageStyle.PROFESSIONAL
     
-    return PromptTemplate.build_batch_prompts(title, content, summary, style_enum, language)
+    return PromptTemplate.build_batch_prompts(
+        title=title,
+        content=content,
+        summary=summary,
+        style=style_enum,
+        max_images=max_images,
+        language=language,
+    )
