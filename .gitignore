@@ -108,3 +108,9 @@ celerybeat.pid
 dump.rdb
 
 backend/app/api/wechat_fixed.py
+
+# AI 工具本地工作区（非项目工作区管理器 .trellis 保留跟踪）
+.agents/
+.codex/
+.claude/
+
