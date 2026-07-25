@@ -1,0 +1,49 @@
+/* 项目品牌紫 · 与写作台主色一致 */
+#nice {
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+  font-size: 16px;
+  line-height: 1.8;
+  color: #334155;
+  letter-spacing: 0.02em;
+  max-width: 677px;
+  margin: 0 auto;
+  background: #ffffff;
+}
+#nice h1 {
+  font-size: 22px;
+  font-weight: 700;
+  color: #5b21b6;
+  text-align: center;
+  margin: 1.3em 0 0.9em;
+}
+#nice h2 {
+  font-size: 18px;
+  font-weight: 700;
+  color: #6d28d9;
+  margin: 1.45em 0 0.7em;
+  padding-left: 12px;
+  border-left: 4px solid #8b5cf6;
+}
+#nice h3 {
+  font-size: 16px;
+  font-weight: 700;
+  color: #7c3aed;
+  margin: 1.15em 0 0.5em;
+}
+#nice p { margin: 0.9em 0; text-align: justify; }
+#nice a { color: #7c3aed; border-bottom: 1px solid #c4b5fd; text-decoration: none; }
+#nice strong { color: #6d28d9; font-weight: 700; }
+#nice blockquote {
+  margin: 1em 0;
+  padding: 0.75em 1em;
+  border-left: 4px solid #8b5cf6;
+  background: #f5f3ff;
+  color: #5b5675;
+}
+#nice ul, #nice ol { margin: 0.8em 0; padding-left: 1.6em; }
+#nice li { margin: 0.35em 0; }
+#nice code { background: #f3e8ff; color: #6d28d9; padding: 2px 5px; border-radius: 3px; font-size: 0.9em; }
+#nice pre { background: #1e1b4b; color: #e9d5ff; padding: 14px; border-radius: 8px; overflow-x: auto; }
+#nice pre code { background: transparent; color: #e9d5ff; }
+#nice img { max-width: 100% !important; height: auto !important; display: block; margin: 1em auto; border-radius: 6px; }
+#nice hr { border: none; border-top: 1px solid #ddd6fe; margin: 1.7em 0; }

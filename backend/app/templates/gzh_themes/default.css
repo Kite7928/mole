@@ -1,0 +1,82 @@
+/* doocs/md 经典蓝风格 · 公众号内联友好 */
+#nice {
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  font-size: 16px;
+  line-height: 1.75;
+  color: #3f3f3f;
+  letter-spacing: 0.02em;
+  word-break: break-word;
+  max-width: 677px;
+  margin: 0 auto;
+  padding: 0;
+  background: #ffffff;
+}
+#nice h1 {
+  font-size: 22px;
+  font-weight: 700;
+  color: #2c3e50;
+  text-align: center;
+  margin: 1.4em 0 0.9em;
+  line-height: 1.4;
+  border-bottom: none;
+}
+#nice h2 {
+  font-size: 18px;
+  font-weight: 700;
+  color: #576b95;
+  margin: 1.5em 0 0.7em;
+  padding-left: 12px;
+  border-left: 4px solid #576b95;
+  line-height: 1.4;
+}
+#nice h3 {
+  font-size: 16px;
+  font-weight: 700;
+  color: #576b95;
+  margin: 1.2em 0 0.55em;
+}
+#nice p {
+  margin: 0.9em 0;
+  text-align: justify;
+  line-height: 1.8;
+}
+#nice a { color: #576b95; text-decoration: none; border-bottom: 1px solid #576b95; }
+#nice strong { color: #576b95; font-weight: 700; }
+#nice em { color: #666; font-style: italic; }
+#nice blockquote {
+  margin: 1em 0;
+  padding: 0.7em 1em;
+  border-left: 4px solid #576b95;
+  background: #f7f7f7;
+  color: #666;
+}
+#nice ul, #nice ol { margin: 0.8em 0; padding-left: 1.6em; }
+#nice li { margin: 0.35em 0; line-height: 1.7; }
+#nice code {
+  font-family: Consolas, Monaco, monospace;
+  background: #f5f5f5;
+  padding: 2px 5px;
+  border-radius: 3px;
+  font-size: 0.9em;
+  color: #d14;
+}
+#nice pre {
+  background: #f6f8fa;
+  padding: 12px 14px;
+  border-radius: 6px;
+  overflow-x: auto;
+  margin: 1em 0;
+  border: 1px solid #eee;
+}
+#nice pre code { background: transparent; color: #333; padding: 0; }
+#nice img {
+  max-width: 100% !important;
+  height: auto !important;
+  display: block;
+  margin: 1em auto;
+  border-radius: 4px;
+}
+#nice table { border-collapse: collapse; width: 100%; margin: 1em 0; }
+#nice th, #nice td { border: 1px solid #e5e5e5; padding: 8px 10px; }
+#nice th { background: #f7f7f7; font-weight: 600; }
+#nice hr { border: none; border-top: 1px solid #eaeaea; margin: 1.6em 0; }
