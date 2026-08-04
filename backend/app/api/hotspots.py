@@ -5,16 +5,24 @@
 
 from fastapi import APIRouter, HTTPException, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, desc, func, and_
+from sqlalchemy import select, desc, func, and_, or_
 from typing import Optional, List, Dict, Any
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 import json
 
 from ..core.database import get_db
 from ..core.logger import logger
 from ..services.hotspot_service import hotspot_service, HotspotSource
+from ..services.task_queue import task_queue
 from ..models.hotspot import Hotspot, HotspotTrend
+from ..schemas.hotspot_canonical import (
+    from_hotspot_row,
+    from_live_dict,
+    serialize_canonical_list,
+)
+from .news_create import QuickCreateRequest, _create_article_core
 
 router = APIRouter()
 
@@ -37,8 +45,7 @@ class HotspotResponse(BaseModel):
     is_processed: Optional[bool]
     created_at: str
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class HotspotTrendResponse(BaseModel):
@@ -68,45 +75,85 @@ class HotspotFilterRequest(BaseModel):
 
 @router.get("/", response_model=dict)
 async def get_hotspots(
-    limit: int = 20
+    limit: int = 20,
+    source: Optional[str] = Query(
+        default=None,
+        description="热源 id，如 weibo/zhihu；all 或不传表示全部",
+    ),
+    db: AsyncSession = Depends(get_db),
 ):
     """
     获取热门话题列表
 
+    数据优先取自数据库(由 arq worker 定时抓取落库,毫秒级返回)。
+    仅当库中尚无有效热点时(如首次部署、worker 未跑),才兜底实时抓取一次。
+
     Args:
         limit: 返回数量限制
+        source: 可选热源 id（与 HotspotSource.value 对齐）
+        db: 数据库会话
 
     Returns:
-        热门话题列表
+        热门话题列表（Canonical envelope）
     """
     try:
-        logger.info(f"获取热门话题，数量限制: {limit}")
-        
-        # 获取热点数据
-        hotspots = await hotspot_service.fetch_all_hotspots(count=limit)
-        
-        # 合并所有来源的热点
+        source_filter = (source or "").strip().lower()
+        if source_filter in {"", "all"}:
+            source_filter = ""
+
+        logger.info(f"获取热门话题，数量限制: {limit}, 来源: {source_filter or 'all'}")
+
+        # 优先查库:仅取有效热点,按归一化分数降序(次级用原始热度打破并列)
+        # heat_score 是跨源可比的 0-100 分数,直接用 heat 排序会因各源量纲不同而失真
+        conditions = [Hotspot.is_active == True]  # noqa: E712
+        if source_filter:
+            conditions.append(Hotspot.source == source_filter)
+
+        query = (
+            select(Hotspot)
+            .where(and_(*conditions))
+            .order_by(desc(Hotspot.heat_score), desc(Hotspot.heat))
+            .limit(limit)
+        )
+        result = await db.execute(query)
+        rows = result.scalars().all()
+
+        if rows:
+            items = [from_hotspot_row(r) for r in rows]
+            return serialize_canonical_list(items, limit=limit, source="db")
+
+        # 兜底:库中无数据时实时抓取一次(不落库,仅本次返回)
+        logger.info("热点库为空，回退到实时抓取")
+        live_sources = None
+        if source_filter:
+            try:
+                live_sources = [HotspotSource(source_filter)]
+            except ValueError:
+                # 未知源：返回空列表而非抓全源再滤空
+                return serialize_canonical_list([], limit=limit, source="live")
+
+        hotspots = await hotspot_service.fetch_all_hotspots(live_sources, count=limit)
+
         all_hotspots = []
-        for source, items in hotspots.items():
+        for src, items in hotspots.items():
+            if source_filter and str(src).lower() != source_filter:
+                continue
             for item in items:
-                all_hotspots.append({
-                    "rank": item.get("rank", 0),
-                    "title": item.get("title", ""),
-                    "url": item.get("url", ""),
-                    "source": source,
-                    "category": item.get("category", ""),
-                    "heat": item.get("heat", 0),
-                    "created_at": item.get("created_at", "")
-                })
-        
-        # 按热度排序
-        all_hotspots.sort(key=lambda x: x["heat"], reverse=True)
-        
-        return {
-            "items": all_hotspots[:limit],
-            "total": len(all_hotspots),
-            "limit": limit
-        }
+                live = dict(item) if isinstance(item, dict) else {}
+                live.setdefault("source", src)
+                all_hotspots.append(from_live_dict(live, source=str(src)))
+
+        # 与查库分支保持一致:按跨源可比的 heat_score 排序,次级用原始热度
+        all_hotspots.sort(
+            key=lambda x: (x.heat_score, x.heat_raw or 0.0),
+            reverse=True,
+        )
+
+        return serialize_canonical_list(
+            all_hotspots[:limit],
+            limit=limit,
+            source="live",
+        )
 
     except Exception as e:
         logger.error(f"获取热门话题失败: {str(e)}")
@@ -171,17 +218,23 @@ async def get_merged_hotspots(
 
 @router.post("/refresh", response_model=dict)
 async def refresh_hotspots():
-    """刷新热门话题"""
+    """
+    手动触发一次热点抓取并落库。
+
+    抓取+落库是耗时操作(需并发请求多个外部源),因此改为异步入队:
+    立即返回 job_id,由独立 arq worker 执行,前端可凭 job_id 查询状态。
+    """
     try:
-        hotspots = await hotspot_service.fetch_all_hotspots()
+        job_id = await task_queue.enqueue("fetch_and_persist_hotspots")
         return {
             "success": True,
-            "message": "热门话题刷新成功",
-            "data": hotspots
+            "message": "热点刷新任务已入队",
+            "job_id": job_id,
+            "status": "queued",
         }
     except Exception as e:
-        logger.error(f"刷新热门话题失败: {str(e)}")
-        raise HTTPException(status_code=500, detail=f"刷新热门话题失败: {str(e)}")
+        logger.error(f"触发热点刷新失败: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"触发热点刷新失败: {str(e)}")
 
 
 @router.get("/sources", response_model=dict)
@@ -190,19 +243,24 @@ async def get_hotspot_sources():
     try:
         from ..services.hotspot_service import HotspotSource, HotspotCategory
 
+        source_labels = {
+            "weibo": "微博热搜",
+            "zhihu": "知乎热榜",
+            "bilibili": "B站热门",
+            "douyin": "抖音热点",
+            "toutiao": "今日头条",
+            "kr36": "36氪",
+            "sspai": "少数派",
+            "reddit": "Reddit 真实讨论",
+            "bluesky": "Bluesky 观点动态",
+            "x_rss": "X 的 RSS/RSSHub 补充源",
+        }
         sources = [
             {
                 "value": source.value,
-                "name": source.value.upper(),
-                "description": {
-                    "weibo": "微博热搜",
-                    "zhihu": "知乎热榜",
-                    "bilibili": "B站热门",
-                    "douyin": "抖音热点",
-                    "toutiao": "今日头条",
-                    "kr36": "36氪",
-                    "sspai": "少数派"
-                }.get(source.value, source.value)
+                # name 使用可读中文，供前端 platforms 直接消费
+                "name": source_labels.get(source.value, source.value),
+                "description": source_labels.get(source.value, source.value),
             }
             for source in HotspotSource
         ]
@@ -574,5 +632,36 @@ async def get_hotspot_stats(
         raise HTTPException(status_code=500, detail=f"获取热点统计失败: {str(e)}")
 
 
-# 导入所需的函数
-from sqlalchemy import or_
+@router.post("/{hotspot_id}/create-article", response_model=dict)
+async def create_article_from_hotspot(
+    hotspot_id: int,
+    request: Optional[QuickCreateRequest] = None,
+    db: AsyncSession = Depends(get_db),
+):
+    """从 Hotspot 表记录一键成稿，复用 news_create 核心逻辑。"""
+    try:
+        result = await db.execute(select(Hotspot).where(Hotspot.id == hotspot_id))
+        hotspot = result.scalar_one_or_none()
+        if not hotspot:
+            raise HTTPException(status_code=404, detail="热点不存在")
+
+        news_like = SimpleNamespace(
+            title=hotspot.title,
+            url=hotspot.url or f"https://local.hotspot/{hotspot.id}",
+            summary=hotspot.summary or hotspot.title,
+            source_name=hotspot.source,
+            source=hotspot.source,
+        )
+
+        return await _create_article_core(
+            db,
+            news_like,
+            request,
+            redirect_from=f"&from_hotspot={hotspot_id}",
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"从热点创建文章失败: {str(e)}")
+        await db.rollback()
+        raise HTTPException(status_code=500, detail=f"创建文章失败: {str(e)}")
