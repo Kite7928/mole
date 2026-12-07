@@ -1,5 +1,7 @@
 'use client'
 
+import { apiFetch } from '@/lib/api'
+
 import { useState, useEffect } from 'react'
 import {
   FileText,
@@ -32,19 +34,15 @@ import {
 } from 'lucide-react'
 import Link from 'next/link'
 import { API_URL, deleteArticle as deleteArticleAPI, copyArticle as copyArticleAPI } from '@/lib/api'
-import MultiplatformPublishDialog from '@/components/multiplatform-publish-dialog'
 
 export default function ArticlesPage() {
   const [selectedStatus, setSelectedStatus] = useState('all')
   const [selectedQualityCheckStatus, setSelectedQualityCheckStatus] = useState<'all' | 'pass' | 'warning' | 'blocked' | 'unchecked'>('all')
   const [searchQuery, setSearchQuery] = useState('')
   const [debouncedSearchQuery, setDebouncedSearchQuery] = useState('')
-  const [selectedArticles, setSelectedArticles] = useState<number[]>([])
-  const [batchMode, setBatchMode] = useState(false)
   const [loading, setLoading] = useState(false)
   const [articles, setArticles] = useState<any[]>([])
-  const [showPublishDialog, setShowPublishDialog] = useState(false)
-  const [publishingArticle, setPublishingArticle] = useState<any>(null)
+  const [totalArticles, setTotalArticles] = useState(0)
   const [viewMode, setViewMode] = useState<'table' | 'card'>('card')
   const [sortBy, setSortBy] = useState<'date' | 'read' | 'score'>('date')
 
@@ -67,6 +65,7 @@ export default function ArticlesPage() {
     try {
       setLoading(true)
       const query = new URLSearchParams()
+      query.set('limit', '100')
       if (qualityCheckStatus !== 'all') {
         query.set('quality_check_status', qualityCheckStatus)
       }
@@ -75,26 +74,43 @@ export default function ArticlesPage() {
       }
 
       const queryString = query.toString()
-      const response = await fetch(`${API_URL}/api/articles${queryString ? `?${queryString}` : ''}`)
+      const response = await apiFetch(`${API_URL}/api/articles?${queryString}`)
       if (!response.ok) throw new Error('获取文章列表失败')
+      const totalHeader = response.headers.get('x-total-count')
+      if (totalHeader) {
+        const parsed = Number.parseInt(totalHeader, 10)
+        if (!Number.isNaN(parsed)) setTotalArticles(parsed)
+      }
       const data = await response.json()
       
-      const formattedArticles = data.map((article: any) => ({
-        id: article.id,
-        title: article.title,
-        status: article.status,
-        sourceName: article.source_topic || '原创',
-        coverImage: article.cover_image_url,
-        readCount: typeof article.view_count === 'number' ? article.view_count : 0,
-        likeCount: typeof article.like_count === 'number' ? article.like_count : 0,
-        qualityScore: typeof article.quality_score === 'number' ? article.quality_score : 0,
-        qualityCheckStatus: article.quality_check_status || 'unchecked',
-        qualityCheckedAt: article.quality_checked_at?.substring(0, 16).replace('T', ' ') || null,
-        createdAt: article.created_at?.substring(0, 16).replace('T', ' ') || '',
-        publishedAt: article.updated_at?.substring(0, 16).replace('T', ' ') || null,
-        tags: article.tags || [],
-        platforms: article.platforms || ['wechat'],
-      }))
+      const formattedArticles = data.map((article: any) => {
+        const wechatDraftId = typeof article.wechat_draft_id === 'string' ? article.wechat_draft_id : null
+        const rawStatus = article.status
+        let pipelineStatus: 'local' | 'wechat_draft' | 'failed' = 'local'
+        if (rawStatus === 'failed') pipelineStatus = 'failed'
+        else if (wechatDraftId || rawStatus === 'published' || rawStatus === 'ready') pipelineStatus = 'wechat_draft'
+        else pipelineStatus = 'local'
+
+        return {
+          id: article.id,
+          title: article.title,
+          status: rawStatus,
+          pipelineStatus,
+          wechatDraftId,
+          sourceName: article.source_topic || '原创',
+          coverImage: article.cover_image_url,
+          readCount: typeof article.view_count === 'number' ? article.view_count : 0,
+          likeCount: typeof article.like_count === 'number' ? article.like_count : 0,
+          qualityScore: typeof article.quality_score === 'number' ? article.quality_score : 0,
+          qualityCheckStatus: article.quality_check_status || 'unchecked',
+          qualityCheckedAt: article.quality_checked_at?.substring(0, 16).replace('T', ' ') || null,
+          gzhTheme: typeof article.gzh_theme === 'string' && article.gzh_theme.trim() ? article.gzh_theme.trim() : 'moyu-green',
+          createdAt: article.created_at?.substring(0, 16).replace('T', ' ') || '',
+          publishedAt: article.updated_at?.substring(0, 16).replace('T', ' ') || null,
+          tags: article.tags || [],
+          platforms: article.platforms || ['wechat'],
+        }
+      })
       
       setArticles(formattedArticles)
     } catch (err) {
@@ -106,8 +122,9 @@ export default function ArticlesPage() {
 
   const statuses = [
     { id: 'all', name: '全部', icon: FileText },
-    { id: 'published', name: '已发布', icon: Send },
-    { id: 'draft', name: '草稿', icon: FileEdit },
+    { id: 'local', name: '本地草稿', icon: FileEdit },
+    { id: 'wechat_draft', name: '已推微信草稿', icon: Send },
+    { id: 'failed', name: '推送失败', icon: Zap },
   ]
 
   const qualityCheckStatuses = [
@@ -118,33 +135,48 @@ export default function ArticlesPage() {
     { id: 'unchecked', name: '未质检' },
   ]
 
-  const getStatusConfig = (status: string) => {
-    switch (status) {
-      case 'published':
-        return { 
-          label: '已发布', 
-          bg: 'bg-emerald-50', 
-          text: 'text-emerald-600', 
+  const getStatusConfig = (pipelineStatus: string) => {
+    switch (pipelineStatus) {
+      case 'wechat_draft':
+        return {
+          label: '已推微信草稿',
+          bg: 'bg-emerald-50',
+          text: 'text-emerald-600',
           dot: 'bg-emerald-500',
           icon: CheckCircle
         }
-      case 'draft':
-        return { 
-          label: '草稿', 
-          bg: 'bg-amber-50', 
-          text: 'text-amber-600', 
+      case 'failed':
+        return {
+          label: '推送失败',
+          bg: 'bg-rose-50',
+          text: 'text-rose-600',
+          dot: 'bg-rose-500',
+          icon: Zap
+        }
+      case 'local':
+      default:
+        return {
+          label: '本地草稿',
+          bg: 'bg-amber-50',
+          text: 'text-amber-600',
           dot: 'bg-amber-500',
           icon: Clock
         }
-      default:
-        return { 
-          label: status, 
-          bg: 'bg-gray-50', 
-          text: 'text-gray-600', 
-          dot: 'bg-gray-500',
-          icon: FileText
-        }
     }
+  }
+
+  const themeLabel = (themeId: string) => {
+    const map: Record<string, string> = {
+      'moyu-green': '摸鱼绿',
+      'moyu-ticket': '摸鱼票据',
+      'red-white': '古典红白',
+      graphite: '石墨极简',
+      zen: '留白禅意',
+      olive: '橄榄手记',
+      default: '经典蓝',
+      violet: '品牌紫',
+    }
+    return map[themeId] || themeId
   }
 
   const getQualityCheckConfig = (status: string) => {
@@ -176,27 +208,6 @@ export default function ArticlesPage() {
     }
   }
 
-  const handleMultiplatformPublish = (article: any) => {
-    setPublishingArticle(article)
-    setShowPublishDialog(true)
-  }
-
-  const handleSelectArticle = (id: number) => {
-    if (selectedArticles.includes(id)) {
-      setSelectedArticles(selectedArticles.filter(a => a !== id))
-    } else {
-      setSelectedArticles([...selectedArticles, id])
-    }
-  }
-
-  const handleSelectAll = () => {
-    if (selectedArticles.length === filteredArticles.length) {
-      setSelectedArticles([])
-    } else {
-      setSelectedArticles(filteredArticles.map(a => a.id))
-    }
-  }
-
   const handleDelete = async (article: any) => {
     if (!confirm(`确定要删除"${article.title}"吗？`)) return
     try {
@@ -218,7 +229,7 @@ export default function ArticlesPage() {
   }
 
   const filteredArticles = articles.filter(article => {
-    const matchesStatus = selectedStatus === 'all' || article.status === selectedStatus
+    const matchesStatus = selectedStatus === 'all' || article.pipelineStatus === selectedStatus
     return matchesStatus
   }).sort((a, b) => {
     if (sortBy === 'read') return b.readCount - a.readCount
@@ -233,7 +244,7 @@ export default function ArticlesPage() {
     ? (articles.reduce((sum, a) => sum + a.qualityScore, 0) / articles.length).toFixed(0) 
     : '0'
   const publishRate = articles.length > 0 
-    ? Math.round((articles.filter(a => a.status === 'published').length / articles.length) * 100)
+    ? Math.round((articles.filter(a => a.pipelineStatus === 'wechat_draft').length / articles.length) * 100)
     : 0
   const checkedArticlesCount = articles.filter(a => a.qualityCheckStatus !== 'unchecked').length
   const passedArticlesCount = articles.filter(a => a.qualityCheckStatus === 'pass').length
@@ -253,7 +264,7 @@ export default function ArticlesPage() {
 
   // 热门文章（最近发布且表现好）
   const hotArticles = articles
-    .filter(a => a.status === 'published')
+    .filter(a => a.pipelineStatus === 'wechat_draft')
     .sort((a, b) => (b.readCount * 0.6 + b.likeCount * 10 * 0.4) - (a.readCount * 0.6 + a.likeCount * 10 * 0.4))
     .slice(0, 3)
 
@@ -265,7 +276,7 @@ export default function ArticlesPage() {
           {/* 主标题区 */}
           <div className="px-6 py-4 flex items-center justify-between">
             <div className="flex items-center gap-4">
-              <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-violet-500 to-purple-600 flex items-center justify-center">
+              <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-night to-night-elevated flex items-center justify-center">
                 <FileText className="w-5 h-5 text-white" />
               </div>
               <div>
@@ -285,7 +296,7 @@ export default function ArticlesPage() {
               </Link>
               <Link
                 href="/articles/create"
-                className="flex items-center gap-2 px-4 py-2 rounded-xl bg-gradient-to-r from-violet-500 to-purple-600 text-white text-sm font-medium hover:from-violet-600 hover:to-purple-700 transition-colors shadow-lg shadow-purple-500/20"
+                className="flex items-center gap-2 px-4 py-2 rounded-xl bg-gradient-to-r from-night to-night-elevated text-white text-sm font-medium hover:brightness-110 transition-colors shadow-lg shadow-night/20"
               >
                 <Sparkles className="w-4 h-4" />
                 AI创作
@@ -301,14 +312,14 @@ export default function ArticlesPage() {
                   <FileText className="w-4 h-4 text-slate-400" />
                   <span className="text-xs text-slate-500">总作品</span>
                 </div>
-                <p className="text-2xl font-semibold text-slate-900">{articles.length}</p>
+                <p className="text-2xl font-semibold text-slate-900">{totalArticles || articles.length}</p>
               </div>
               <div className="bg-emerald-50 rounded-xl px-4 py-3">
                 <div className="flex items-center gap-2 mb-1">
                   <Send className="w-4 h-4 text-emerald-500" />
-                  <span className="text-xs text-emerald-600">已发布</span>
+                  <span className="text-xs text-emerald-600">已推草稿</span>
                 </div>
-                <p className="text-2xl font-semibold text-emerald-700">{articles.filter(a => a.status === 'published').length}</p>
+                <p className="text-2xl font-semibold text-emerald-700">{articles.filter(a => a.pipelineStatus === 'wechat_draft').length}</p>
               </div>
               <div className="bg-blue-50 rounded-xl px-4 py-3">
                 <div className="flex items-center gap-2 mb-1">
@@ -324,12 +335,12 @@ export default function ArticlesPage() {
                 </div>
                 <p className="text-2xl font-semibold text-pink-700">{totalLikes.toLocaleString()}</p>
               </div>
-              <div className="bg-violet-50 rounded-xl px-4 py-3">
+              <div className="bg-brand-soft rounded-xl px-4 py-3">
                 <div className="flex items-center gap-2 mb-1">
-                  <Target className="w-4 h-4 text-violet-500" />
-                  <span className="text-xs text-violet-600">平均分</span>
+                  <Target className="w-4 h-4 text-star-trail" />
+                  <span className="text-xs text-night">平均分</span>
                 </div>
-                <p className="text-2xl font-semibold text-violet-700">{avgScore}</p>
+                <p className="text-2xl font-semibold text-night">{avgScore}</p>
               </div>
               <div className="bg-emerald-50 rounded-xl px-4 py-3">
                 <div className="flex items-center gap-2 mb-1">
@@ -359,7 +370,7 @@ export default function ArticlesPage() {
                   placeholder="搜索文章标题..."
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  className="w-full pl-9 pr-3 py-2 rounded-xl bg-white border border-slate-200 text-sm focus:outline-none focus:border-violet-400 focus:ring-2 focus:ring-violet-100"
+                  className="w-full pl-9 pr-3 py-2 rounded-xl bg-white border border-slate-200 text-sm focus:outline-none focus:border-night/50 focus:ring-2 focus:ring-starlight/25"
                 />
               </div>
 
@@ -368,14 +379,14 @@ export default function ArticlesPage() {
                 {statuses.map((status) => {
                   const count = status.id === 'all' 
                     ? articles.length 
-                    : articles.filter(a => a.status === status.id).length
+                    : articles.filter(a => a.pipelineStatus === status.id).length
                   return (
                     <button
                       key={status.id}
                       onClick={() => setSelectedStatus(status.id)}
                       className={`flex items-center gap-1.5 px-4 py-1.5 rounded-lg text-sm font-medium transition-all ${
                         selectedStatus === status.id
-                          ? 'bg-violet-500 text-white'
+                          ? 'bg-night text-white'
                           : 'text-slate-600 hover:bg-slate-100'
                       }`}
                     >
@@ -436,27 +447,10 @@ export default function ArticlesPage() {
               </div>
             </div>
 
-            {/* 批量操作栏 */}
-            {batchMode && selectedArticles.length > 0 && (
-              <div className="mb-4 bg-violet-50 border border-violet-200 rounded-xl px-4 py-3 flex items-center justify-between">
-                <span className="text-sm text-violet-700">
-                  已选择 <strong>{selectedArticles.length}</strong> 篇文章
-                </span>
-                <div className="flex items-center gap-2">
-                  <button onClick={() => setSelectedArticles([])} className="px-3 py-1 rounded-lg text-sm text-violet-600 hover:bg-violet-100">
-                    取消
-                  </button>
-                  <button className="px-3 py-1 rounded-lg text-sm bg-red-500 text-white hover:bg-red-600">
-                    批量删除
-                  </button>
-                </div>
-              </div>
-            )}
-
             {/* 文章列表 */}
             {loading ? (
               <div className="flex items-center justify-center py-20">
-                <Loader2 className="w-6 h-6 animate-spin text-violet-500" />
+                <Loader2 className="w-6 h-6 animate-spin text-star-trail" />
               </div>
             ) : filteredArticles.length === 0 ? (
               <div className="text-center py-16 bg-white rounded-2xl border border-slate-200">
@@ -465,7 +459,7 @@ export default function ArticlesPage() {
                 </div>
                 <p className="text-slate-500 mb-4">暂无文章，开始您的创作之旅</p>
                 <Link href="/articles/create">
-                  <button className="px-5 py-2 bg-violet-500 text-white rounded-xl text-sm font-medium hover:bg-violet-600">
+                  <button className="px-5 py-2 bg-night text-white rounded-xl text-sm font-medium hover:bg-night">
                     创建第一篇文章
                   </button>
                 </Link>
@@ -474,14 +468,14 @@ export default function ArticlesPage() {
               /* 卡片视图 - 自媒体友好 */
               <div className="space-y-3">
                 {filteredArticles.map((article, index) => {
-                  const statusConfig = getStatusConfig(article.status)
+                  const statusConfig = getStatusConfig(article.pipelineStatus)
                   const qualityCheckConfig = getQualityCheckConfig(article.qualityCheckStatus)
                   const isHot = article.readCount > 2000 || article.likeCount > 100
                   
                   return (
                     <div
                       key={article.id}
-                      className="group bg-white rounded-2xl border border-slate-200 hover:border-violet-200 hover:shadow-lg transition-all duration-200 overflow-hidden"
+                      className="group bg-white rounded-2xl border border-slate-200 hover:border-night/20 hover:shadow-lg transition-all duration-200 overflow-hidden"
                     >
                       <div className="flex p-4 gap-4">
                         {/* 封面 */}
@@ -499,7 +493,7 @@ export default function ArticlesPage() {
                         <div className="flex-1 min-w-0 flex flex-col justify-between">
                           <div>
                             <div className="flex items-center gap-2 mb-1">
-                              <h3 className="font-medium text-slate-900 truncate group-hover:text-violet-600 transition-colors">
+                              <h3 className="font-medium text-slate-900 truncate group-hover:text-night transition-colors">
                                 {article.title}
                               </h3>
                               {isHot && (
@@ -515,6 +509,9 @@ export default function ArticlesPage() {
                               </span>
                               <span className={`px-2 py-0.5 rounded ${qualityCheckConfig.bg} ${qualityCheckConfig.text}`}>
                                 {qualityCheckConfig.label}
+                              </span>
+                              <span className="px-2 py-0.5 rounded bg-brand-soft text-night">
+                                {themeLabel(article.gzhTheme)}
                               </span>
                               <span className="flex items-center gap-1">
                                 <Calendar className="w-3 h-3" />
@@ -551,13 +548,6 @@ export default function ArticlesPage() {
 
                         {/* 操作 */}
                         <div className="flex flex-col justify-center gap-1">
-                          <button
-                            onClick={() => handleMultiplatformPublish(article)}
-                            className="p-2 rounded-lg hover:bg-violet-50 text-slate-400 hover:text-violet-500 transition-colors"
-                            title="发布"
-                          >
-                            <Globe className="w-4 h-4" />
-                          </button>
                           <Link
                             href={`/articles/create?editId=${article.id}`}
                             className="p-2 rounded-lg hover:bg-blue-50 text-slate-400 hover:text-blue-500 transition-colors"
@@ -596,7 +586,7 @@ export default function ArticlesPage() {
                   </thead>
                   <tbody className="divide-y divide-slate-100">
                     {filteredArticles.map((article) => {
-                      const statusConfig = getStatusConfig(article.status)
+                      const statusConfig = getStatusConfig(article.pipelineStatus)
                       const qualityCheckConfig = getQualityCheckConfig(article.qualityCheckStatus)
                       return (
                         <tr key={article.id} className="hover:bg-slate-50 transition-colors">
@@ -645,9 +635,6 @@ export default function ArticlesPage() {
                           </td>
                           <td className="px-3 py-3">
                             <div className="flex items-center justify-center gap-1">
-                              <button onClick={() => handleMultiplatformPublish(article)} className="p-1.5 rounded-lg hover:bg-violet-50 text-slate-400 hover:text-violet-500">
-                                <Globe className="w-4 h-4" />
-                              </button>
                               <Link href={`/articles/create?editId=${article.id}`} className="p-1.5 rounded-lg hover:bg-blue-50 text-slate-400 hover:text-blue-500">
                                 <Edit className="w-4 h-4" />
                               </Link>
@@ -671,14 +658,6 @@ export default function ArticlesPage() {
             {filteredArticles.length > 0 && (
               <div className="mt-4 flex items-center justify-between text-sm text-slate-500">
                 <span>共 {filteredArticles.length} 篇文章</span>
-                <button
-                  onClick={() => setBatchMode(!batchMode)}
-                  className={`px-3 py-1.5 rounded-lg text-sm ${
-                    batchMode ? 'bg-violet-500 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                  }`}
-                >
-                  {batchMode ? '完成' : '批量管理'}
-                </button>
               </div>
             )}
           </div>
@@ -745,14 +724,14 @@ export default function ArticlesPage() {
             </div>
 
             {/* 创作建议 */}
-            <div className="bg-gradient-to-br from-violet-500 to-purple-600 rounded-2xl p-4 text-white">
+            <div className="bg-gradient-to-br from-night to-night-elevated rounded-2xl p-4 text-white">
               <div className="flex items-center gap-2 mb-3">
                 <Sparkles className="w-4 h-4" />
                 <span className="font-medium text-sm">创作建议</span>
               </div>
               <div className="space-y-2 text-sm text-white/90">
-                <p>📊 发布率 <strong>{publishRate}%</strong>，{publishRate < 50 ? '建议加快发布节奏' : '保持良好！'}</p>
-                <p>📝 草稿 <strong>{articles.filter(a => a.status === 'draft').length}</strong> 篇待发布</p>
+                <p>📊 推草稿率 <strong>{publishRate}%</strong>，{publishRate < 50 ? '可继续从今日可写选题' : '节奏不错'}</p>
+                <p>📝 本地草稿 <strong>{articles.filter(a => a.pipelineStatus === 'local').length}</strong> 篇</p>
                 <p>🎯 平均评分 <strong>{avgScore}</strong> 分</p>
               </div>
               <Link href="/hotspots" className="mt-3 flex items-center gap-1 text-sm text-white/80 hover:text-white">
@@ -768,7 +747,7 @@ export default function ArticlesPage() {
               </div>
               <div className="space-y-2">
                 <Link href="/articles/create" className="flex items-center gap-2 p-2 rounded-xl hover:bg-slate-50 text-slate-600 text-sm transition-colors">
-                  <Plus className="w-4 h-4 text-violet-500" />
+                  <Plus className="w-4 h-4 text-star-trail" />
                   新建文章
                 </Link>
                 <Link href="/hotspots" className="flex items-center gap-2 p-2 rounded-xl hover:bg-slate-50 text-slate-600 text-sm transition-colors">
@@ -781,18 +760,6 @@ export default function ArticlesPage() {
         </div>
       </div>
 
-      {/* 发布对话框 */}
-      {showPublishDialog && publishingArticle && (
-        <MultiplatformPublishDialog
-          isOpen={showPublishDialog}
-          onClose={() => {
-            setShowPublishDialog(false)
-            setPublishingArticle(null)
-          }}
-          articleId={publishingArticle.id}
-          articleTitle={publishingArticle.title}
-        />
-      )}
     </div>
   )
 }

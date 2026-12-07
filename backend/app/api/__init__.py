@@ -9,15 +9,10 @@ from . import (
     unified_ai_advanced,
     ai_streaming,
     hotspots,
-    templates,
-    charts,
-    creator,
-    publish,
-    multiplatform,
     preview,
     rss_sources,
     image_providers,
-    commercial_growth,
+    uploads,
 )
 
 __all__ = [
@@ -31,13 +26,8 @@ __all__ = [
     "unified_ai_advanced",
     "ai_streaming",
     "hotspots",
-    "templates",
-    "charts",
-    "creator",
-    "publish",
-    "multiplatform",
     "preview",
     "rss_sources",
     "image_providers",
-    "commercial_growth",
+    "uploads",
 ]
