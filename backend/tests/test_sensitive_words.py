@@ -1,104 +1,63 @@
-"""
-敏感词审查功能测试
-"""
-import asyncio
-import sys
-import os
+"""敏感词分级审查回归测试。
 
-# 添加项目根目录到 Python 路径
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
+覆盖当前语义：block 级由发布闸门拦截，不做静默替换；
+review 级命中后按软替换表处理，未配置替换词的保持原样。
+"""
 
 from app.services.sensitive_words import (
-    filter_sensitive_words,
     check_sensitive_words,
+    filter_sensitive_words,
+    get_all_sensitive_words,
     get_replacement,
-    get_all_sensitive_words
+    sensitive_lexicon_service,
 )
 
 
-async def test_sensitive_words():
-    """测试敏感词过滤功能"""
-    print("=" * 60)
-    print("测试敏感词审查功能")
-    print("=" * 60)
-    
-    # 测试用例 1：包含多个敏感词的文章
-    test_content_1 = """
-    这篇文章讲述如何通过自动化股票赚钱的方式，使用ChatGPT和DeepSeek等AI工具，
-    在微信和抖音上推广，最终实现暴富的目标。你需要翻墙访问一些资源，
-    但要注意不要使用盗版软件。
-    """
-    
-    print("\n测试用例 1：包含多个敏感词的文章")
-    print(f"原始内容:\n{test_content_1}")
-    
-    filtered_1 = filter_sensitive_words(test_content_1)
-    print(f"\n过滤后内容:\n{filtered_1}")
-    
-    found_1 = check_sensitive_words(test_content_1)
-    print(f"\n检测到的敏感词: {found_1}")
-    
-    # 验证替换是否正确
-    assert "自动化" not in filtered_1
-    assert "智能联动" in filtered_1
-    assert "股票" not in filtered_1
-    assert "权益资产" in filtered_1
-    assert "赚钱" not in filtered_1
-    assert "获取收益" in filtered_1
-    
-    print("✅ 测试用例 1 通过")
-    
-    # 测试用例 2：不包含敏感词的文章
-    test_content_2 = """
-    这是一个关于科技发展的科普文章，介绍了新技术在医疗、教育、
-    交通等领域的应用，以及未来的发展趋势。
-    """
-    
-    print("\n" + "=" * 60)
-    print("测试用例 2：不包含敏感词的文章")
-    print(f"原始内容:\n{test_content_2}")
-    
-    filtered_2 = filter_sensitive_words(test_content_2)
-    print(f"\n过滤后内容:\n{filtered_2}")
-    
-    found_2 = check_sensitive_words(test_content_2)
-    print(f"\n检测到的敏感词: {found_2 if found_2 else '无'}")
-    
-    # 验证内容未被修改
-    assert filtered_2 == test_content_2
-    assert len(found_2) == 0
-    
-    print("✅ 测试用例 2 通过")
-    
-    # 测试用例 3：获取所有敏感词映射
-    print("\n" + "=" * 60)
-    print("测试用例 3：获取所有敏感词映射")
-    
+def test_scan_separates_block_and_review():
+    """同时命中 block 与 review 时，按级别分别返回。"""
+    content = "这款产品全网第一，本次活动限时免费。"
+    result = sensitive_lexicon_service.scan(content)
+
+    assert "全网第一" in result["block"]
+    assert "限时免费" in result["review"]
+    assert result["blocked"] is True
+
+
+def test_review_only_is_not_blocked():
+    """只有 review 级命中时不拦截发布。"""
+    result = sensitive_lexicon_service.scan("内部渠道消息，仅供参考。")
+
+    assert result["block"] == []
+    assert "内部渠道" in result["review"]
+    assert result["blocked"] is False
+
+
+def test_filter_replaces_review_but_keeps_block():
+    """软替换只处理配置了替换词的 review 词，block 词原样保留。"""
+    content = "全网第一的产品，限时免费，欢迎免费领取。"
+    filtered = filter_sensitive_words(content)
+
+    assert "全网第一" in filtered
+    assert "限时免费" not in filtered
+    assert "限时开放" in filtered
+    assert "免费领取" not in filtered
+    assert "点击了解" in filtered
+
+
+def test_clean_content_untouched():
+    """无命中时内容与检测结果都不变。"""
+    content = "这是一篇介绍医疗、教育与交通领域新技术的科普文章。"
+    filtered = filter_sensitive_words(content)
+
+    assert filtered == content
+    assert check_sensitive_words(content) == []
+
+
+def test_legacy_word_map_and_replacement():
+    """旧接口仍可读取词库与替换映射。"""
     all_words = get_all_sensitive_words()
-    print(f"敏感词总数: {len(all_words)}")
-    print("\n敏感词映射表（前10个）:")
-    for i, (word, replacement) in enumerate(list(all_words.items())[:10]):
-        print(f"  {i+1}. {word} -> {replacement}")
-    
-    print("✅ 测试用例 3 通过")
-    
-    # 测试用例 4：测试单个敏感词替换
-    print("\n" + "=" * 60)
-    print("测试用例 4：测试单个敏感词替换")
-    
-    test_word = "股票"
-    replacement = get_replacement(test_word)
-    print(f"敏感词: {test_word}")
-    print(f"替换词: {replacement}")
-    
-    assert replacement == "权益资产"
-    
-    print("✅ 测试用例 4 通过")
-    
-    print("\n" + "=" * 60)
-    print("✅ 所有测试通过！")
-    print("=" * 60)
 
-
-if __name__ == "__main__":
-    asyncio.run(test_sensitive_words())
+    assert all_words["全网第一"] == "block"
+    assert all_words["限时免费"] == "review"
+    assert get_replacement("免费领取") == "点击了解"
+    assert get_replacement("不存在的词") == "不存在的词"

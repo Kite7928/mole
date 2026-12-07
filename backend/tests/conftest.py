@@ -1,6 +1,6 @@
 import pytest
-import asyncio
-from httpx import AsyncClient
+from contextlib import asynccontextmanager
+from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -50,22 +50,36 @@ async def db(db_session: AsyncSession):
 
 
 @pytest.fixture(scope="function")
-async def client(db_session: AsyncSession):
-    """Create a test client."""
+async def anonymous_client(db_session: AsyncSession):
+    """Create a client with the test database but no authenticated session."""
     async def override_get_db():
         yield db_session
 
-    app.dependency_overrides[get_db] = override_get_db
+    @asynccontextmanager
+    async def override_admin_auth_session_context():
+        yield db_session
 
-    async with AsyncClient(app=app, base_url="http://test") as ac:
+    app.dependency_overrides[get_db] = override_get_db
+    app.state.admin_auth_session_context = override_admin_auth_session_context
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
         yield ac
 
     app.dependency_overrides.clear()
+    from app.core.database import get_db_session
+    app.state.admin_auth_session_context = get_db_session
 
 
-@pytest.fixture(scope="session")
-def event_loop():
-    """Create an event loop for async tests."""
-    loop = asyncio.get_event_loop_policy().new_event_loop()
-    yield loop
-    loop.close()
+@pytest.fixture(scope="function")
+async def client(anonymous_client: AsyncClient, monkeypatch):
+    """Create an authenticated client so existing API tests keep exercising routes."""
+    monkeypatch.setattr(settings, "DEBUG", True)
+    monkeypatch.setattr(settings, "ADMIN_USERNAME", "test-admin", raising=False)
+    monkeypatch.setattr(settings, "ADMIN_INITIAL_PASSWORD", "test-password", raising=False)
+    monkeypatch.setattr(settings, "ADMIN_SESSION_SECRET", "test-session-secret", raising=False)
+    login = await anonymous_client.post(
+        "/api/auth/login",
+        json={"username": "test-admin", "password": "test-password"},
+    )
+    assert login.status_code == 200
+    yield anonymous_client

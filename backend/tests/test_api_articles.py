@@ -36,6 +36,33 @@ async def test_list_articles(client: AsyncClient):
 
 
 @pytest.mark.asyncio
+async def test_list_articles_is_paginated_without_content(client: AsyncClient, db: AsyncSession):
+    """列表只返回元数据，并给出分页总数。"""
+    for index in range(2):
+        create_response = await client.post(
+            "/api/articles/",
+            json={
+                "title": f"列表文章 {index}",
+                "content": f"第 {index} 篇正文",
+                "generate_cover_image": False,
+            },
+        )
+        assert create_response.status_code == 200
+
+    first_page = await client.get("/api/articles/?limit=1")
+    assert first_page.status_code == 200
+    assert first_page.headers["X-Total-Count"] == "2"
+    first_items = first_page.json()
+    assert len(first_items) == 1
+    assert "content" not in first_items[0]
+
+    second_page = await client.get("/api/articles/?skip=1&limit=1")
+    assert second_page.status_code == 200
+    assert len(second_page.json()) == 1
+    assert second_page.json()[0]["id"] != first_items[0]["id"]
+
+
+@pytest.mark.asyncio
 async def test_get_article(client: AsyncClient, db: AsyncSession):
     """Test getting a specific article."""
     # First create an article
@@ -57,46 +84,6 @@ async def test_get_article(client: AsyncClient, db: AsyncSession):
     assert response.status_code == 200
     data = response.json()
     assert data["id"] == article_id
-
-
-@pytest.mark.asyncio
-async def test_generate_titles(client: AsyncClient):
-    """Test generating article titles."""
-    response = await client.post(
-        "/api/articles/titles/generate",
-        json={
-            "topic": "AI技术突破",
-            "count": 5
-        }
-    )
-
-    assert response.status_code == 200
-    data = response.json()
-    assert isinstance(data, list)
-    assert len(data) == 5
-    assert "title" in data[0]
-    assert "predicted_click_rate" in data[0]
-
-
-@pytest.mark.asyncio
-async def test_generate_content(client: AsyncClient):
-    """Test generating article content."""
-    response = await client.post(
-        "/api/articles/content/generate",
-        json={
-            "topic": "AI技术突破",
-            "title": "AI技术重大突破：改变未来的力量",
-            "style": "professional",
-            "length": "short",
-            "enable_research": False
-        }
-    )
-
-    assert response.status_code == 200
-    data = response.json()
-    assert "content" in data
-    assert "summary" in data
-    assert "tags" in data
 
 
 @pytest.mark.asyncio

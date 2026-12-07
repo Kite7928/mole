@@ -3,16 +3,21 @@ uvicorn[standard]==0.27.0
 python-multipart==0.0.6
 python-dotenv==1.0.0
 
-# Database
+# Database - PostgreSQL 主库,SQLite 保留仅用于本地数据迁移脚本
 sqlalchemy==2.0.25
+asyncpg==0.29.0
 aiosqlite==0.19.0
+alembic==1.13.1
 
-# AI
+# Cache & Queue
+redis==5.0.3
+arq==0.25.0
+
+# AI - OpenAI 兼容协议
 openai==1.10.0
 
 # Web scraping
 httpx==0.26.0
-playwright==1.41.0
 beautifulsoup4==4.12.3
 feedparser==6.0.10
 
@@ -21,7 +26,6 @@ Pillow==10.2.0
 
 # Markdown processing
 markdown==3.6
-markdown-extensions==2.13
 Pygments==2.17.2
 lxml==5.1.0
 premailer==3.10.0
@@ -33,7 +37,10 @@ aiofiles==23.2.1
 python-dateutil==2.8.2
 pytz==2023.3.post1
 
+# Auth
+pyjwt[crypto]==2.8.0
+passlib[bcrypt]==1.7.4
+
 # Testing
 pytest==7.4.4
 pytest-asyncio==0.23.3
-httpx==0.26.0
