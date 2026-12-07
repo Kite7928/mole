@@ -72,7 +72,8 @@ class TaskQueueFacade:
                 raise RuntimeError(
                     "无法连接 Redis（ARQ 任务队列依赖）。"
                     f"当前 REDIS_URL={settings.REDIS_URL}。"
-                    "请先执行: docker compose up -d redis"
+                    "本地 SQLite 模式会自动改用进程内定时抓取；"
+                    "需要 ARQ 队列时执行: docker compose up -d redis"
                 ) from exc
             logger.info("ARQ Redis 连接池已创建")
         return self._redis

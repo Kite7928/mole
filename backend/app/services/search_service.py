@@ -80,6 +80,21 @@ class SearchService:
             logger.error(f"FTS5初始化失败: {e}")
             raise
     
+    async def ensure_ready(self) -> None:
+        """建表并把已有文章补进索引；重复调用安全。"""
+        await self.initialize_fts()
+        async with async_session_maker() as session:
+            indexed = (
+                await session.execute(text("SELECT COUNT(*) FROM article_search"))
+            ).scalar_one()
+            if indexed:
+                return
+            articles = (
+                await session.execute(text("SELECT COUNT(*) FROM articles"))
+            ).scalar_one()
+        if articles:
+            await self.rebuild_index()
+
     async def rebuild_index(self):
         """
         重建全文搜索索引

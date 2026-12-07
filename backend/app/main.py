@@ -1,6 +1,7 @@
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from fastapi.encoders import jsonable_encoder
 from fastapi.staticfiles import StaticFiles
 from contextlib import asynccontextmanager
 from typing import Any
@@ -8,21 +9,27 @@ import time
 from pathlib import Path
 import json
 
-from .core.config import settings
+from .core.auth import ADMIN_SESSION_COOKIE, request_requires_admin_auth, unauthorized_response
+from .core.config import settings, validate_runtime_security_settings
 from .core.logger import logger
-from .core.database import init_db, close_db
+from .core.database import close_db, get_db_session, init_db
 from .models import *  # 导入所有模型以注册到 Base.metadata
-from .api import articles, news, unified_ai, wechat, config, health, hotspots, templates, charts, creator, ai_streaming, publish, multiplatform, unified_ai_advanced, preview, rss_sources, search, image_providers, article_images, analytics, content_strategy, ai_enhance, publish_queue, observability, commercial_growth
-from .api.unified_ai import providers_alias_router
+from .api import auth, articles, news, unified_ai, wechat, config, health, hotspots, ai_streaming, unified_ai_advanced, preview, rss_sources, sources, search, image_providers, article_images, ai_enhance, observability, demo, uploads
 from .services.unified_ai_service import (
     unified_ai_service,
     AIProviderError,
     NoAvailableProviderError
 )
-from .services.memory_cache import initialize_caches, close_caches
-from .services.async_task_queue import initialize_task_queue, close_task_queue
-from .services.stats_sync_service import initialize_stats_sync, close_stats_sync
+from .services.task_queue import initialize_task_queue, close_task_queue
 from .services.image_provider_manager import image_provider_manager
+from .services.news_fetcher import news_fetcher_service
+from .services.image_generation_service import image_generation_service
+from .services.hotspot_service import hotspot_service
+from .services.wechat_service import wechat_service
+from .services.admin_auth_service import admin_auth_service
+from .services.runtime_credentials import runtime_credential_service
+from .services.inprocess_scheduler import inprocess_hotspot_scheduler
+from .services.search_service import search_service
 
 
 class CustomJSONResponse(JSONResponse):
@@ -45,24 +52,54 @@ async def lifespan(app: FastAPI):
     """应用生命周期管理器"""
     # 启动
     logger.info(f"启动 {settings.APP_NAME} v{settings.APP_VERSION}")
-    await init_db()
-    logger.info("数据库初始化完成")
+    validate_runtime_security_settings()
+    if settings.LOCAL_DEV_DB_BOOTSTRAP:
+        await init_db()
+        logger.info("本地开发数据库初始化完成")
+    else:
+        logger.info("跳过自动建表；数据库结构必须由 Alembic 迁移维护")
+
+    # 恢复管理页面保存的加密运行时凭据
+    try:
+        from .core.database import async_session_maker
+        async with async_session_maker() as session:
+            await runtime_credential_service.hydrate_settings(session)
+    except Exception as e:
+        logger.warning(f"恢复运行时凭据失败: {type(e).__name__}")
+
+    # 从 DB 加载违禁词分级词库（无表/空表时回退种子词库，不阻断启动）
+    try:
+        from sqlalchemy import select as _select
+        from .core.database import async_session_maker as _maker
+        from .models.sensitive_lexicon import SensitiveWordLexicon as _Lexicon
+        from .services.sensitive_words import sensitive_lexicon_service as _svc
+        async with _maker() as session:
+            rows = (await session.scalars(_select(_Lexicon))).all()
+            _svc.reload_from_db([r.to_dict() for r in rows])
+        logger.info("违禁词分级词库加载完成（block/review 分级生效）")
+    except Exception as e:
+        logger.warning(f"违禁词库 DB 加载失败，使用内置种子词库: {type(e).__name__}")
 
     # 初始化AI服务
     await unified_ai_service.initialize()
     logger.info("AI服务初始化完成")
 
-    # 初始化缓存服务
-    await initialize_caches()
-    logger.info("缓存服务初始化完成")
+    # 初始化任务队列。Redis 只影响后台任务，不应阻断本地工作台启动。
+    try:
+        await initialize_task_queue()
+        logger.info("任务队列初始化完成")
+    except Exception as e:
+        logger.warning("任务队列不可用，进入本地降级模式: %s", e)
+        if settings.DATABASE_URL.startswith("sqlite"):
+            await inprocess_hotspot_scheduler.start()
 
-    # 初始化任务队列
-    await initialize_task_queue()
-    logger.info("任务队列初始化完成")
-
-    # 初始化统计同步服务（1小时同步一次）
-    await initialize_stats_sync()
-    logger.info("统计同步服务初始化完成")
+    # SQLite 本地模式：初始化 FTS5 全文搜索
+    if settings.DATABASE_URL.startswith("sqlite"):
+        try:
+            await search_service.ensure_ready()
+            logger.info("全文搜索初始化完成")
+        except Exception as e:
+            logger.warning("全文搜索初始化失败: %s", e)
 
     # 初始化图片提供商默认配置
     try:
@@ -79,9 +116,21 @@ async def lifespan(app: FastAPI):
     # 关闭
     logger.info("关闭应用...")
     await unified_ai_service.close()
+    await inprocess_hotspot_scheduler.stop()
     await close_task_queue()
-    await close_stats_sync()
-    await close_caches()
+
+    managed_services = [
+        ("news_fetcher_service", news_fetcher_service),
+        ("image_generation_service", image_generation_service),
+        ("hotspot_service", hotspot_service),
+        ("wechat_service", wechat_service),
+    ]
+    for service_name, service in managed_services:
+        try:
+            await service.close()
+        except Exception as e:
+            logger.warning(f"关闭 {service_name} 失败: {e}")
+
     await close_db()
     logger.info("所有服务已关闭")
 
@@ -102,6 +151,7 @@ app = FastAPI(
     lifespan=lifespan,
     default_response_class=CustomJSONResponse  # 使用自定义JSON响应类
 )
+app.state.admin_auth_session_context = get_db_session
 
 # 添加中间件
 app.add_middleware(
@@ -110,6 +160,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["X-Total-Count"],
 )
 
 
@@ -133,6 +184,25 @@ async def log_requests(request: Request, call_next):
     response.headers["X-Process-Time"] = str(process_time)
 
     return response
+
+
+@app.middleware("http")
+async def require_admin_session(request: Request, call_next):
+    """Protect every non-health API endpoint with an opaque server-side session."""
+    if not request_requires_admin_auth(request):
+        return await call_next(request)
+
+    token = request.cookies.get(ADMIN_SESSION_COOKIE)
+    if not token:
+        return unauthorized_response()
+
+    async with request.app.state.admin_auth_session_context() as db:
+        account = await admin_auth_service.authenticate_session(db, token)
+    if account is None:
+        return unauthorized_response()
+
+    request.state.admin_account = account
+    return await call_next(request)
 
 
 # AI服务异常处理器
@@ -181,6 +251,7 @@ async def global_exception_handler(request: Request, exc: Exception):
 
 # 注册路由
 app.include_router(health.router, prefix="/api/health", tags=["健康检查"])
+app.include_router(auth.router, prefix="/api/auth", tags=["管理员认证"])
 app.include_router(articles.router, prefix="/api/articles", tags=["文章管理"])
 app.include_router(article_images.router, prefix="/api/articles/{article_id}/images", tags=["文章配图"])
 app.include_router(news.router, prefix="/api/news", tags=["新闻热点"])
@@ -188,24 +259,18 @@ app.include_router(wechat.router, prefix="/api/wechat", tags=["微信集成"])
 app.include_router(unified_ai.router, prefix="/api/ai", tags=["AI服务"])
 app.include_router(unified_ai_advanced.router, prefix="/api/ai/advanced", tags=["AI服务-进阶"])
 app.include_router(ai_streaming.router, prefix="/api/ai-stream", tags=["AI流式服务"])
-app.include_router(providers_alias_router, prefix="/api/unified-ai", tags=["AI服务-兼容"])
 app.include_router(config.router, prefix="/api/config", tags=["配置管理"])
 app.include_router(hotspots.router, prefix="/api/hotspots", tags=["热门话题"])
-app.include_router(templates.router, prefix="/api/templates", tags=["模板管理"])
-app.include_router(charts.router, prefix="/api/charts", tags=["数据图表"])
-app.include_router(creator.router, prefix="/api/creator", tags=["自媒体工具"])
-app.include_router(publish.router, prefix="/api/publish", tags=["多平台发布"])
-app.include_router(multiplatform.router, prefix="/api/multiplatform", tags=["多平台发布-Mixpost"])
+# charts / creator / templates：无前端入口，规格范围外，不再挂载（文件保留只读遗留）
 app.include_router(preview.router, prefix="/api/preview", tags=["文章预览"])
 app.include_router(rss_sources.router, prefix="/api/rss-sources", tags=["RSS源管理"])
+app.include_router(demo.router, prefix="/api/demo", tags=["演示模式"])
+app.include_router(sources.router, prefix="/api/sources", tags=["可信来源与候选"])
 app.include_router(search.router, prefix="/api/search", tags=["全文搜索"])
 app.include_router(image_providers.router, prefix="/api/image-providers", tags=["图片生成配置"])
-app.include_router(analytics.router, prefix="/api/analytics", tags=["数据分析"])
-app.include_router(content_strategy.router, prefix="/api/content-strategy", tags=["内容策略"])
 app.include_router(ai_enhance.router, prefix="/api/ai-enhance", tags=["AI增强"])
-app.include_router(publish_queue.router, prefix="/api/publish-queue", tags=["发布队列"])
 app.include_router(observability.router, prefix="/api/observability", tags=["可观测性"])
-app.include_router(commercial_growth.router, prefix="/api/commercial-growth", tags=["商业化增长"])
+app.include_router(uploads.router, prefix="/api", tags=["文件上传"])
 
 # 挂载静态文件服务（用于提供上传的图片）
 uploads_dir = Path(settings.UPLOAD_DIR)
