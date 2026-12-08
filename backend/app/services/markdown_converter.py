@@ -428,55 +428,71 @@ class MarkdownConverterService:
     async def convert_with_custom_theme(
         self,
         markdown_text: str,
-        theme: str = "default"
+        theme: str = "default",
+        inline_css: bool = True,
     ) -> str:
         """
-        Convert Markdown to HTML with custom theme.
+        Convert Markdown/HTML to WeChat HTML with gzh theme pack.
 
-        Args:
-            markdown_text: Markdown text to convert
-            theme: Theme name
-
-        Returns:
-            HTML string with custom theme
+        Themes come from templates/gzh_themes (doocs + gzh-design inspired).
         """
-        # Generate custom style
-        style = await self.generate_custom_style(theme)
+        from .gzh_theme_service import gzh_theme_service
 
-        # Convert Markdown
-        html = await self.convert_to_html(markdown_text, style=style, inline_css=False)
+        def _md_to_html(text: str) -> str:
+            return markdown.markdown(
+                text,
+                extensions=[
+                    "tables",
+                    "fenced_code",
+                    "codehilite",
+                    "nl2br",
+                    "sane_lists",
+                    "toc",
+                    "attr_list",
+                ],
+            )
 
+        html = gzh_theme_service.render_fragment_with_theme(
+            markdown_text,
+            theme_id=theme,
+            inline_css=inline_css,
+            markdown_convert=_md_to_html,
+        )
         return html
 
     async def convert_to_wechat_html(
         self,
         markdown_text: str,
-        inline_css: bool = True
+        inline_css: bool = True,
+        theme: str = "default",
     ) -> str:
         """
-        Convert Markdown to WeChat-compatible HTML with official style.
+        Convert Markdown to WeChat-compatible HTML.
 
-        Args:
-            markdown_text: Markdown text to convert
-            inline_css: Whether to inline CSS styles
-
-        Returns:
-            HTML string with WeChat style
+        Default path now uses the multi-theme pack (classic blue),
+        which is more paste/publish friendly than the legacy stylesheet-only path.
         """
         try:
-            # Convert with WeChat style
-            html = await self.convert_to_html(
+            html = await self.convert_with_custom_theme(
                 markdown_text,
+                theme=theme or "default",
                 inline_css=inline_css,
-                use_wechat_style=True
             )
-            
-            logger.info("Markdown converted to WeChat HTML successfully")
+            logger.info("Markdown converted to WeChat HTML successfully theme=%s", theme or "default")
             return html
-            
         except Exception as e:
             logger.error(f"Error converting to WeChat HTML: {str(e)}")
-            raise
+            # 回退旧路径，保证发布不中断
+            try:
+                html = await self.convert_to_html(
+                    markdown_text,
+                    inline_css=inline_css,
+                    use_wechat_style=True,
+                )
+                logger.warning("Fell back to legacy wechat_style converter")
+                return html
+            except Exception:
+                raise
 
 
 # Global instance

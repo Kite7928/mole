@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, Text, DateTime, Enum, Float, Boolean, Index, ForeignKey
+from sqlalchemy import Column, Integer, String, Text, DateTime, Enum, Float, Boolean, Index
 from sqlalchemy.sql import func
 from sqlalchemy.orm import relationship
 from ..core.database import Base
@@ -41,6 +41,8 @@ class Article(Base):
     # 微信相关
     wechat_draft_id = Column(String(200), nullable=True)  # 草稿ID
     wechat_publish_time = Column(DateTime, nullable=True)   # 发布时间
+    # 公众号排版主题（gzh theme pack id，如 moyu-green / red-white）
+    gzh_theme = Column(String(50), nullable=True, default="moyu-green")
 
     # 质量评分
     quality_score = Column(Float, nullable=True)           # 0-100分
@@ -97,13 +99,9 @@ class Article(Base):
             return
         self.quality_check_data = json.dumps(data, ensure_ascii=False)
 
-    # 关联关系
-    schedules = relationship("PublishSchedule", back_populates="article", cascade="all, delete-orphan")
-    
-    # 系列文章关联
-    series_id = Column(Integer, ForeignKey("article_series.id"), nullable=True)
-    series = relationship("ArticleSeries", back_populates="articles")
-    series_order = Column(Integer, default=0)  # 在系列中的排序
+    # series_id 列仍在库中（历史迁移），ORM 不再加载范围外的系列/排期对象。
+    series_id = Column(Integer, nullable=True)
+    series_order = Column(Integer, default=0)
 
     def __repr__(self):
         return f"<Article(id={self.id}, title='{self.title}', status='{self.status}')>"

@@ -1,35 +1,39 @@
 """
 文章预览API路由
-支持 Markdown 实时转换、模板预览、自定义样式
+支持 Markdown 实时转换、多主题预览、排版校验
 """
 
 from fastapi import APIRouter, HTTPException
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, List
 from pydantic import BaseModel, Field
 from ..core.logger import logger
 from ..services.markdown_converter import markdown_converter_service
+from ..services.gzh_theme_service import gzh_theme_service
 
 router = APIRouter()
 
 
 class ConvertRequest(BaseModel):
     """Markdown 转换请求"""
-    markdown: str = Field(..., description="Markdown 内容")
+    markdown: str = Field(..., description="Markdown 或 HTML 内容")
     style: Optional[str] = Field(None, description="自定义样式（可选）")
     inline_css: bool = Field(True, description="是否内联 CSS")
-    use_wechat_style: bool = Field(False, description="是否使用微信样式")
+    use_wechat_style: bool = Field(False, description="是否使用微信样式（兼容旧字段）")
+    theme: str = Field(default="default", description="主题 ID")
 
 
 class ConvertResponse(BaseModel):
     """转换响应"""
     html: str
     word_count: int
+    theme: str = "default"
+    validation: Optional[Dict[str, Any]] = None
     preview_url: Optional[str] = None
 
 
 class ThemeRequest(BaseModel):
     """主题请求"""
-    theme: str = Field(default="default", description="主题名称：default/blue/green/purple/dark")
+    theme: str = Field(default="default", description="主题名称")
 
 
 class ThemeResponse(BaseModel):
@@ -41,202 +45,136 @@ class ThemeResponse(BaseModel):
 
 class ConvertWithThemeRequest(BaseModel):
     """带主题的转换请求"""
-    markdown: str = Field(..., description="Markdown 内容")
+    markdown: str = Field(..., description="Markdown 或 HTML 内容")
     theme: str = Field(default="default", description="主题名称")
+    inline_css: bool = Field(True, description="是否内联 CSS")
+    with_validation: bool = Field(True, description="是否返回排版校验")
+
+
+class ValidateRequest(BaseModel):
+    html: str = Field(..., description="待校验 HTML")
 
 
 @router.post("/convert", response_model=ConvertResponse)
 async def convert_markdown(request: ConvertRequest):
-    """
-    Markdown 转微信 HTML
-    
-    将 Markdown 文本转换为适合微信公众号发布的 HTML
-    
-    Args:
-        request: 转换请求
-    
-    Returns:
-        转换结果
-    """
+    """Markdown/HTML 转公众号 HTML（支持 theme）"""
     try:
-        logger.info(f"转换 Markdown，长度: {len(request.markdown)} 字符")
-        
-        # 转换 Markdown
-        html = await markdown_converter_service.convert_to_html(
-            request.markdown,
-            style=request.style,
-            inline_css=request.inline_css,
-            use_wechat_style=request.use_wechat_style
+        theme_id = gzh_theme_service.resolve_theme_id(
+            request.theme if request.theme else ("default" if request.use_wechat_style else "default")
         )
-        
-        # 计算字数
-        word_count = len(request.markdown)
-        
-        logger.info(f"Markdown 转换完成，字数: {word_count}")
-        
+        logger.info("转换内容 length=%s theme=%s", len(request.markdown), theme_id)
+
+        if request.style:
+            html = await markdown_converter_service.convert_to_html(
+                request.markdown,
+                style=request.style,
+                inline_css=request.inline_css,
+                use_wechat_style=False,
+            )
+        else:
+            html = await markdown_converter_service.convert_with_custom_theme(
+                request.markdown,
+                theme=theme_id,
+                inline_css=request.inline_css,
+            )
+
+        validation = gzh_theme_service.validate(html)
         return ConvertResponse(
             html=html,
-            word_count=word_count
+            word_count=len(request.markdown),
+            theme=theme_id,
+            validation=validation,
         )
-        
     except Exception as e:
-        logger.error(f"转换 Markdown 失败: {str(e)}")
+        logger.error("转换 Markdown 失败: %s", str(e))
         raise HTTPException(status_code=500, detail=f"转换失败: {str(e)}")
 
 
 @router.post("/convert/wechat", response_model=ConvertResponse)
 async def convert_to_wechat_html(request: ConvertRequest):
-    """
-    Markdown 转微信 HTML（带官方样式）
-    
-    使用微信官方样式转换 Markdown
-    
-    Args:
-        request: 转换请求
-    
-    Returns:
-        转换结果
-    """
+    """Markdown 转微信 HTML（主题包默认经典蓝）"""
     try:
-        logger.info(f"转换 Markdown 为微信 HTML，长度: {len(request.markdown)} 字符")
-        
-        # 转换为微信 HTML
+        theme_id = gzh_theme_service.resolve_theme_id(request.theme or "default")
         html = await markdown_converter_service.convert_to_wechat_html(
             request.markdown,
-            inline_css=request.inline_css
+            inline_css=request.inline_css,
+            theme=theme_id,
         )
-        
-        # 计算字数
-        word_count = len(request.markdown)
-        
-        logger.info(f"微信 HTML 转换完成，字数: {word_count}")
-        
+        validation = gzh_theme_service.validate(html)
         return ConvertResponse(
             html=html,
-            word_count=word_count
+            word_count=len(request.markdown),
+            theme=theme_id,
+            validation=validation,
         )
-        
     except Exception as e:
-        logger.error(f"转换微信 HTML 失败: {str(e)}")
+        logger.error("转换微信 HTML 失败: %s", str(e))
         raise HTTPException(status_code=500, detail=f"转换失败: {str(e)}")
 
 
 @router.post("/convert/theme", response_model=ConvertResponse)
 async def convert_with_theme(request: ConvertWithThemeRequest):
-    """
-    使用自定义主题转换 Markdown
-    
-    Args:
-        request: 转换请求
-    
-    Returns:
-        转换结果
-    """
+    """使用指定主题转换"""
     try:
-        logger.info(f"使用主题转换 Markdown: {request.theme}")
-        
-        # 使用主题转换
+        theme_id = gzh_theme_service.resolve_theme_id(request.theme)
+        logger.info("使用主题转换: %s", theme_id)
         html = await markdown_converter_service.convert_with_custom_theme(
             request.markdown,
-            theme=request.theme
+            theme=theme_id,
+            inline_css=request.inline_css,
         )
-        
-        # 计算字数
-        word_count = len(request.markdown)
-        
-        logger.info(f"主题转换完成，字数: {word_count}")
-        
+        validation = gzh_theme_service.validate(html) if request.with_validation else None
         return ConvertResponse(
             html=html,
-            word_count=word_count
+            word_count=len(request.markdown),
+            theme=theme_id,
+            validation=validation,
         )
-        
     except Exception as e:
-        logger.error(f"主题转换失败: {str(e)}")
+        logger.error("主题转换失败: %s", str(e))
         raise HTTPException(status_code=500, detail=f"转换失败: {str(e)}")
 
 
-@router.get("/themes", response_model=list)
+@router.get("/themes")
 async def get_available_themes():
-    """
-    获取可用主题列表
-    
-    Returns:
-        主题列表
-    """
+    """获取可用主题列表（doocs + gzh-design + 项目主题）"""
     try:
-        themes = ["default", "blue", "green", "purple", "dark"]
-        theme_descriptions = {
-            "default": "默认主题（经典蓝）",
-            "blue": "蓝色主题（清新）",
-            "green": "绿色主题（活力）",
-            "purple": "紫色主题（优雅）",
-            "dark": "暗黑主题（护眼）"
-        }
-        
-        result = []
-        for theme in themes:
-            result.append({
-                "name": theme,
-                "description": theme_descriptions.get(theme, ""),
-                "colors": {}
-            })
-        
-        logger.info(f"返回 {len(result)} 个可用主题")
+        result = gzh_theme_service.list_themes()
+        logger.info("返回 %s 个可用主题", len(result))
         return result
-        
     except Exception as e:
-        logger.error(f"获取主题列表失败: {str(e)}")
+        logger.error("获取主题列表失败: %s", str(e))
         raise HTTPException(status_code=500, detail=f"获取主题列表失败: {str(e)}")
 
 
 @router.post("/theme/generate", response_model=ThemeResponse)
 async def generate_theme(request: ThemeRequest):
-    """
-    生成主题样式
-    
-    Args:
-        request: 主题请求
-    
-    Returns:
-        主题样式
-    """
+    """返回主题 CSS 与色板"""
     try:
-        logger.info(f"生成主题样式: {request.theme}")
-        
-        # 生成主题样式
-        style = await markdown_converter_service.generate_custom_style(request.theme)
-        
-        # 提取颜色
-        from bs4 import BeautifulSoup
-        soup = BeautifulSoup(style, 'html.parser')
-        style_text = soup.get_text()
-        
-        # 简单的颜色提取
-        colors = {
+        theme_id = gzh_theme_service.resolve_theme_id(request.theme)
+        meta = next((t for t in gzh_theme_service.list_themes() if t["id"] == theme_id), None)
+        style = gzh_theme_service.get_theme_style_tag(theme_id)
+        colors = (meta or {}).get("colors") or {
             "primary": "#576b95",
             "background": "#ffffff",
             "text": "#333333",
-            "border": "#eeeeee"
         }
-        
-        logger.info(f"主题样式生成完成: {request.theme}")
-        
-        return ThemeResponse(
-            style=style,
-            theme=request.theme,
-            colors=colors
-        )
-        
+        return ThemeResponse(style=style, theme=theme_id, colors=colors)
     except Exception as e:
-        logger.error(f"生成主题样式失败: {str(e)}")
+        logger.error("生成主题样式失败: %s", str(e))
         raise HTTPException(status_code=500, detail=f"生成主题样式失败: {str(e)}")
+
+
+@router.post("/validate")
+async def validate_html(request: ValidateRequest):
+    """公众号 HTML 轻量校验"""
+    return gzh_theme_service.validate(request.html)
 
 
 @router.get("/health")
 async def health_check():
-    """健康检查"""
     return {
         "status": "healthy",
-        "service": "preview"
+        "service": "preview",
+        "themes": len(gzh_theme_service.list_themes()),
     }

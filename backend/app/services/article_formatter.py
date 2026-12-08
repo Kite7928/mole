@@ -153,16 +153,18 @@ class ArticleFormatter:
     
     @staticmethod
     def _highlight_keywords(content: str) -> str:
-        """高亮关键词"""
-        result = content
-        
-        for keyword in ArticleFormatter.KEYWORDS:
-            # 使用粗体标记关键词
-            pattern = f"({keyword})"
-            replacement = r"**\1**"
-            result = re.sub(pattern, replacement, result, flags=re.IGNORECASE)
-        
-        return result
+        """高亮关键词。
+
+        原实现逐个关键词 re.sub(每次都会重新编译正则并全文本扫描一次),
+        对 N 个关键词是 O(N * len(content)) 次扫描与拷贝。这里把所有关键词
+        经 re.escape 拼成单个 alternation 正则并预编译,一次 finditer 遍历整串
+        (O(len(content))),替换在 Python 层合并,避免逐关键词的重复全串重建。
+        """
+        pattern = re.compile(
+            "|".join(re.escape(k) for k in ArticleFormatter.KEYWORDS),
+            flags=re.IGNORECASE,
+        )
+        return pattern.sub(lambda m: f"**{m.group(0)}**", content)
     
     @staticmethod
     def _add_emoji(content: str) -> str:
