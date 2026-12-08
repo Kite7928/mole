@@ -4,7 +4,6 @@ OpenAI 兼容提供商实现
 """
 
 from typing import List, Dict, Any, AsyncGenerator
-from openai import AsyncOpenAI
 from ...core.logger import logger
 from ..ai_protocol import (
     is_auth_error,
@@ -39,6 +38,14 @@ class OpenAICompatibleProvider(BaseAIProvider):
         self.default_model = sanitize_model_id(default_model) or default_model
         self.api_protocol = api_protocol if api_protocol in {"auto", "chat_completions", "responses"} else "auto"
         self._http_client = None
+        self._client = None
+        self._client_initialized = False
+
+    def _ensure_client(self) -> None:
+        """首次调用时才创建 SDK/HTTP 客户端，避免拖慢应用导入与启动。"""
+        if self._client_initialized:
+            return
+        self._client_initialized = True
         self._init_client()
 
     def _init_client(self):
@@ -46,6 +53,8 @@ class OpenAICompatibleProvider(BaseAIProvider):
         if self.api_key:
             try:
                 import httpx
+                from openai import AsyncOpenAI
+
                 # 设置更长的超时时间（连接30秒，读取10分钟），确保长内容生成不会中断
                 timeout = httpx.Timeout(600.0, connect=30.0, read=600.0, write=60.0)
                 http_client = httpx.AsyncClient(timeout=timeout, trust_env=False, follow_redirects=False)
@@ -65,10 +74,8 @@ class OpenAICompatibleProvider(BaseAIProvider):
 
     @property
     def is_available(self) -> bool:
-        """检查提供商是否可用"""
-        if not self.api_key:
-            return False
-        return self._client is not None
+        """检查提供商是否可用（客户端延迟到首次调用时创建）"""
+        return bool(self.api_key)
 
     async def generate(
         self,
@@ -78,9 +85,7 @@ class OpenAICompatibleProvider(BaseAIProvider):
         max_tokens: int = 4000
     ) -> AIResponse:
         """生成AI响应"""
-        if not self._client:
-            raise RuntimeError(f"{self.provider_type.value} 客户端未初始化")
-
+        self._ensure_client()
         model = sanitize_model_id(model) or model
         prefers_responses = should_use_responses_api(self.api_protocol, self.base_url, model)
         use_completion_tokens = uses_max_completion_tokens(self.base_url, model)
@@ -102,6 +107,8 @@ class OpenAICompatibleProvider(BaseAIProvider):
                 model=model,
                 token_usage=TokenUsage(prompt_tokens=0, completion_tokens=0, total_tokens=0),
             )
+        if not self._client:
+            raise RuntimeError(f"{self.provider_type.value} 客户端未初始化")
         if prefers_responses and self.api_protocol == "responses":
             response = await self._client.responses.create(
                 model=model,
@@ -175,6 +182,7 @@ class OpenAICompatibleProvider(BaseAIProvider):
         max_tokens: int = 4000
     ) -> AsyncGenerator[str, None]:
         """流式生成AI响应"""
+        self._ensure_client()
         if not self._client:
             raise RuntimeError(f"{self.provider_type.value} 客户端未初始化")
 

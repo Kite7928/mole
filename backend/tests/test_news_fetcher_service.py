@@ -56,7 +56,11 @@ class TestNewsFetcherService:
         monkeypatch.setattr(settings, "RSS_FETCH_TRUST_ENV", True, raising=False)
 
         with patch("app.services.news_fetcher.httpx.AsyncClient") as client_class:
-            NewsFetcherService()
+            service = NewsFetcherService()
+            assert client_class.call_count == 0
+
+            # 客户端为懒创建：首次访问属性时才按配置实例化
+            service.http_client.get
 
         assert client_class.call_args.kwargs["trust_env"] is True
 

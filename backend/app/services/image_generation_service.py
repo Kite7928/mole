@@ -7,6 +7,7 @@ import httpx
 import hashlib
 from ..core.config import settings
 from ..core.logger import logger
+from ..core.lazy_http import LazyAsyncClient
 from .cache import ai_response_cache
 from .image_provider_manager import image_provider_manager
 from .prompt_templates import get_cover_prompt
@@ -16,7 +17,7 @@ class ImageGenerationService:
     """图片生成服务"""
 
     def __init__(self):
-        self.http_client = httpx.AsyncClient(timeout=120.0)
+        self.http_client = LazyAsyncClient(lambda: httpx.AsyncClient(timeout=120.0))
 
     async def generate_with_dalle(
         self,

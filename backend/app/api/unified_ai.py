@@ -8,7 +8,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from typing import List, Optional, Dict, Any
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from openai import AsyncOpenAI
 import httpx
 import json
 import re
@@ -519,6 +518,8 @@ async def _chat_completion_text(
                 temperature=temperature,
                 max_tokens=token_budget,
             )
+
+        from openai import AsyncOpenAI
 
         async with AsyncOpenAI(
             api_key=api_key,
@@ -1156,6 +1157,8 @@ async def generate_batch_articles(request: BatchArticleRequest, db: AsyncSession
         model = request.model or config.model or "deepseek-chat"
         base_url = config.base_url or "https://api.deepseek.com/v1"
         
+        from openai import AsyncOpenAI
+
         async with AsyncOpenAI(
             api_key=api_key,
             base_url=base_url,
@@ -1327,6 +1330,8 @@ async def auto_generate(request: AutoGenerateRequest, db: AsyncSession = Depends
         )
         
         # 创建OpenAI客户端（使用async with自动管理连接）
+        from openai import AsyncOpenAI
+
         async with AsyncOpenAI(
             api_key=api_key,
             base_url=base_url,

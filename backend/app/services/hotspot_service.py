@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..core.logger import logger
 from ..core.config import settings
 from ..core.exceptions import HotspotFetchError
+from ..core.lazy_http import LazyAsyncClient
 
 
 class HotspotSource(str, Enum):
@@ -83,7 +84,7 @@ class HotspotService:
 
     def __init__(self):
         # 与 news_fetcher 对齐：默认不走系统代理，避免 Windows 坏代理导致全源 ConnectError
-        self.http_client = httpx.AsyncClient(
+        self.http_client = LazyAsyncClient(lambda: httpx.AsyncClient(
             timeout=httpx.Timeout(10.0, connect=3.0),
             follow_redirects=True,
             trust_env=settings.RSS_FETCH_TRUST_ENV,
@@ -93,10 +94,10 @@ class HotspotService:
                     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
                 )
             },
-        )
+        ))
         # 外网源专用客户端：仅在配置 HOTSPOT_EXTERNAL_PROXY 时启用代理
         external_proxy = (settings.HOTSPOT_EXTERNAL_PROXY or "").strip() or None
-        self.external_http_client = httpx.AsyncClient(
+        self.external_http_client = LazyAsyncClient(lambda: httpx.AsyncClient(
             timeout=httpx.Timeout(20.0, connect=8.0),
             follow_redirects=True,
             trust_env=False,
@@ -108,7 +109,7 @@ class HotspotService:
                 ),
                 "Accept": "application/json, text/plain, */*",
             },
-        )
+        ))
         self.cache = {}
         self.cache_duration = 3600  # 缓存1小时
         # 用于执行同步 RSS 解析的线程池

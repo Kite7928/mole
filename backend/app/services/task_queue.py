@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import time
 import uuid
+from dataclasses import replace
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Callable, Dict, List, Optional
@@ -63,24 +64,35 @@ class TaskQueueFacade:
         self._redis: Optional[ArqRedis] = None
         self._redis_settings = _redis_settings_from_url(settings.REDIS_URL)
 
+    async def _create_redis(self, redis_settings: RedisSettings) -> ArqRedis:
+        try:
+            return await create_pool(redis_settings)
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(
+                "无法连接 Redis（ARQ 任务队列依赖）。"
+                f"当前 REDIS_URL={settings.REDIS_URL}。"
+                "本地 SQLite 模式会自动改用进程内定时抓取；"
+                "需要 ARQ 队列时执行: docker compose up -d redis"
+            ) from exc
+
     async def _get_redis(self) -> ArqRedis:
         """惰性获取 ARQ Redis 连接。"""
         if self._redis is None:
-            try:
-                self._redis = await create_pool(self._redis_settings)
-            except Exception as exc:  # noqa: BLE001
-                raise RuntimeError(
-                    "无法连接 Redis（ARQ 任务队列依赖）。"
-                    f"当前 REDIS_URL={settings.REDIS_URL}。"
-                    "本地 SQLite 模式会自动改用进程内定时抓取；"
-                    "需要 ARQ 队列时执行: docker compose up -d redis"
-                ) from exc
+            self._redis = await self._create_redis(self._redis_settings)
             logger.info("ARQ Redis 连接池已创建")
         return self._redis
 
     async def start(self) -> None:
-        """兼容旧接口的启动钩子:预热 Redis 连接。真正的 worker 独立进程运行。"""
-        await self._get_redis()
+        """兼容旧接口的启动钩子:预热 Redis 连接。真正的 worker 独立进程运行。
+
+        启动探测不做重试并缩短连接超时：Redis 未运行时 arq 默认 5 次重试会在
+        Windows 上产生十余秒等待，直接快速降级到本地模式即可；正常入队仍使用完整重试。
+        """
+        if self._redis is None:
+            self._redis = await self._create_redis(
+                replace(self._redis_settings, conn_retries=0, conn_timeout=0.2)
+            )
+            logger.info("ARQ Redis 连接池已创建")
 
     async def stop(self) -> None:
         """释放 Redis 连接池。"""

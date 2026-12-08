@@ -3,18 +3,27 @@
 from typing import Any
 
 from fastapi import HTTPException, Request, status
-from passlib.context import CryptContext
 
 # PBKDF2-SHA256 avoids the incompatible bcrypt 5.x backend in the bundled runtime.
-pwd_context = CryptContext(schemes=["pbkdf2_sha256"], deprecated="auto")
+_pwd_context = None
+
+
+def _get_pwd_context():
+    """延迟加载 passlib：登录时才需要，避免拖慢应用导入与启动。"""
+    global _pwd_context
+    if _pwd_context is None:
+        from passlib.context import CryptContext
+
+        _pwd_context = CryptContext(schemes=["pbkdf2_sha256"], deprecated="auto")
+    return _pwd_context
 
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
-    return pwd_context.verify(plain_password, hashed_password)
+    return _get_pwd_context().verify(plain_password, hashed_password)
 
 
 def get_password_hash(password: str) -> str:
-    return pwd_context.hash(password)
+    return _get_pwd_context().hash(password)
 
 
 async def get_current_user(request: Request) -> dict[str, Any]:

@@ -43,6 +43,8 @@ async def _collect_stream(pieces):
     """驱动 generate_stream，收集最终吐给前端的正文。"""
     provider = OpenAICompatibleProvider.__new__(OpenAICompatibleProvider)
     provider._client = MagicMock()
+    # 跳过懒初始化，直接使用测试注入的假客户端
+    provider._client_initialized = True
 
     async def _create(**_kwargs):
         return _FakeStream([_make_chunk(text) for text in pieces])

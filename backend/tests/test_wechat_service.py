@@ -23,6 +23,10 @@ async def test_http_client_keeps_tls_verification_enabled():
     client.aclose = AsyncMock()
     with patch("app.services.wechat_service.httpx.AsyncClient", return_value=client) as client_cls:
         service = WeChatPublishService()
+        assert client_cls.call_count == 0
+
+        # 客户端为懒创建：首次访问属性时才按配置实例化
+        service.http_client.get
 
     assert client_cls.call_args.kwargs["verify"] is True
     assert client_cls.call_args.kwargs["trust_env"] is False

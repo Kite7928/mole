@@ -235,7 +235,7 @@ class TestUnifiedAIAPI:
         assert len(data) == 2
         assert data[0]["title"] == "测试标题1"
 
-    @patch("app.api.unified_ai.AsyncOpenAI")
+    @patch("openai.AsyncOpenAI")
     @patch("app.api.unified_ai.httpx.AsyncClient")
     @patch("app.api.unified_ai.get_config_from_db")
     async def test_generate_titles_with_custom_runtime(self, mock_get_config, mock_httpx_client, mock_async_openai, client: AsyncClient):

@@ -7,7 +7,6 @@ from fastapi import APIRouter, HTTPException, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 from typing import List, Optional, Dict, Any
 from pydantic import BaseModel, Field
-from openai import AsyncOpenAI
 import httpx
 import re
 from ..core.database import get_db
@@ -174,6 +173,8 @@ score为标题质量评分（0-100）。"""
 
         # 调用AI
         http_client = httpx.AsyncClient(timeout=120.0, follow_redirects=True, trust_env=False)
+        from openai import AsyncOpenAI
+
         async with AsyncOpenAI(api_key=config.api_key, base_url=base_url, http_client=http_client) as client:
             response = await client.chat.completions.create(
                 model=model,
@@ -273,6 +274,8 @@ async def expand_section(request: ExpandSectionRequest, db: AsyncSession = Depen
 请直接输出扩写内容，不要包含任何说明文字。"""
 
         http_client = httpx.AsyncClient(timeout=120.0, follow_redirects=True, trust_env=False)
+        from openai import AsyncOpenAI
+
         async with AsyncOpenAI(api_key=config.api_key, base_url=base_url, http_client=http_client) as client:
             response = await client.chat.completions.create(
                 model=model,
@@ -361,6 +364,8 @@ async def polish_article(request: PolishArticleRequest, db: AsyncSession = Depen
 请直接输出优化后的文章内容，不要包含任何说明文字。"""
 
         http_client = httpx.AsyncClient(timeout=300.0, follow_redirects=True, trust_env=False)
+        from openai import AsyncOpenAI
+
         async with AsyncOpenAI(api_key=config.api_key, base_url=base_url, http_client=http_client) as client:
             response = await client.chat.completions.create(
                 model=model,

@@ -9,6 +9,7 @@ import httpx
 
 from ..core.config import settings
 from ..core.logger import logger
+from ..core.lazy_http import LazyAsyncClient
 
 
 class WeChatPublishService:
@@ -26,7 +27,7 @@ class WeChatPublishService:
     def __init__(self):
         # 增强HTTP客户端配置
         # 明确禁用代理，避免代理配置问题
-        self.http_client = httpx.AsyncClient(
+        self.http_client = LazyAsyncClient(lambda: httpx.AsyncClient(
             verify=True,  # 启用SSL证书验证（安全）
             timeout=httpx.Timeout(120.0, connect=10.0, read=60.0, write=60.0),
             follow_redirects=True,
@@ -35,7 +36,7 @@ class WeChatPublishService:
             ),
             # 明确禁用代理
             trust_env=False,
-        )
+        ))
 
     async def get_access_token(self, app_id: str, app_secret: str) -> str:
         """Fetch a token for connection checks without logging credentials or payloads."""

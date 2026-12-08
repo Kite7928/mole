@@ -9,6 +9,7 @@ from sqlalchemy import select
 
 from ..core.config import settings
 from ..core.logger import logger
+from ..core.lazy_http import LazyAsyncClient
 from ..core.database import async_session_maker
 from ..models.news import NewsItem, NewsSource
 from ..models.rss_source import RssSource as RssSourceModel
@@ -21,11 +22,11 @@ class NewsFetcherService:
         # 单次请求超时收敛到 10 秒:连接 5 秒 + 读取 10 秒。
         # 原 30 秒在国内直连境外/慢速 RSS 时会被 2 次重试放大到 60 秒,
         # 叠加 RSSHub 回退后单源可达 120 秒,远超前端超时。
-        self.http_client = httpx.AsyncClient(
+        self.http_client = LazyAsyncClient(lambda: httpx.AsyncClient(
             timeout=httpx.Timeout(10.0, connect=5.0),
             follow_redirects=True,
             trust_env=settings.RSS_FETCH_TRUST_ENV,
-        )
+        ))
         self.rss_fetch_retries = max(1, int(settings.RSS_FETCH_RETRIES))
         self.rss_fetch_retry_delay = max(0.2, float(settings.RSS_FETCH_RETRY_DELAY))
 

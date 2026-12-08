@@ -6,6 +6,7 @@ from typing import List, Dict, Any, AsyncGenerator
 import httpx
 import tiktoken
 from ...core.config import settings
+from ...core.lazy_http import LazyAsyncClient
 from ...core.logger import logger
 from . import AIProvider, AIResponse, TokenUsage
 from .base import BaseAIProvider
@@ -22,7 +23,7 @@ class GeminiProvider(BaseAIProvider):
     ):
         super().__init__(AIProvider.GEMINI, api_key, base_url)
         self.default_model = default_model
-        self._http_client = httpx.AsyncClient(timeout=60.0)
+        self._http_client = LazyAsyncClient(lambda: httpx.AsyncClient(timeout=60.0))
 
     @property
     def is_available(self) -> bool:
