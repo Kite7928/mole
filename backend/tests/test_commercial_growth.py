@@ -55,8 +55,8 @@ def test_evaluate_score_threshold_fail():
 
 
 @pytest.mark.asyncio
-async def test_create_metrics_sync_job_response_shape(client: AsyncClient):
-    """create_metrics_sync_job: returns success + job payload structure."""
+async def test_create_metrics_sync_job_endpoint_removed(client: AsyncClient):
+    """商业增长 metrics sync API 已下线；保留 service 层评分，路由应 404。"""
     response = await client.post(
         "/api/commercial-growth/sync-jobs",
         json={
@@ -68,17 +68,7 @@ async def test_create_metrics_sync_job_response_shape(client: AsyncClient):
             "run_async": False,
         },
     )
-
-    assert response.status_code == 200
-    data = response.json()
-
-    assert data["success"] is True
-    assert "job" in data
-    assert data["job"]["id"] > 0
-    assert data["job"]["source"] == "external_api"
-    assert data["job"]["status"] == "pending"
-    assert data["job"]["request_payload"]["article_ids"] == [1, 2]
-    assert data["job"]["request_payload"]["run_async"] is False
+    assert response.status_code == 404
 
 
 def test_publish_compliance_blocks_medical_marketing_without_qualification():
@@ -111,8 +101,9 @@ def test_publish_compliance_warns_for_marketing_without_ad_disclosure():
 
 @pytest.mark.asyncio
 async def test_publish_gate_check_api_returns_blocking_result(client: AsyncClient):
+    """发布合规闸门已并入 /api/wechat/compliance/check（commercial-growth 路由已下线）。"""
     response = await client.post(
-        "/api/commercial-growth/publish-gate/check",
+        "/api/wechat/compliance/check",
         json={
             "title": "今日头条新闻播报",
             "summary": "每日新闻更新",

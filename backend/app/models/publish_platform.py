@@ -31,10 +31,10 @@ class PlatformConfig(Base):
     id = Column(Integer, primary_key=True, index=True)
     platform = Column(Enum(PlatformType), nullable=False, index=True)
     
-    # 登录配置（加密存储）
-    cookies = Column(Text, nullable=True)           # Cookie数据（JSON格式）
-    token = Column(String(1000), nullable=True)     # API Token
-    session_data = Column(Text, nullable=True)      # 其他会话数据
+    # 旧多平台能力已停用；凭据不得持久化到数据库。
+
+
+
     
     # 状态
     is_enabled = Column(Boolean, default=False)     # 是否启用

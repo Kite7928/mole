@@ -86,6 +86,17 @@ PUBLISH_COMPLIANCE_RULES = [
     },
 ]
 
+# 预编译每组关键词为单个 alternation 正则:原实现对每个关键词各做一次
+# `kw in text` 子串扫描(O(组内关键词数 × 文本长度)),现每组一次 finditer
+# 遍历即可收集全部命中,把发布前合规检查的调用次数与扫描遍数降为常数级。
+_RULE_GROUP_PATTERNS = [
+    [
+        re.compile("|".join(re.escape(k) for k in group))
+        for group in rule.get("keyword_groups", [])
+    ]
+    for rule in PUBLISH_COMPLIANCE_RULES
+]
+
 
 class CommercialGrowthService:
     """商业化规则与数据回流服务。"""
@@ -183,7 +194,7 @@ class CommercialGrowthService:
         if not hits:
             return []
 
-        has_ad_disclosure = any(mark in normalized_text for mark in ["#广告", "广告", "推广"]) 
+        has_ad_disclosure = any(mark in normalized_text for mark in ["#广告", "广告", "推广"])
         if has_ad_disclosure:
             return []
 
@@ -225,12 +236,20 @@ class CommercialGrowthService:
         required_qualification_keys: set[str] = set()
         triggered_rules: list[dict[str, Any]] = []
 
-        for rule in PUBLISH_COMPLIANCE_RULES:
+        for rule_idx, rule in enumerate(PUBLISH_COMPLIANCE_RULES):
             matched_keywords: list[str] = []
             matched_groups = 0
 
-            for group in rule.get("keyword_groups", []):
-                group_hits = [keyword for keyword in group if keyword.lower() in normalized_text]
+            patterns = _RULE_GROUP_PATTERNS[rule_idx]
+            for pattern in patterns:
+                # 单个 alternation 正则一次扫描;finditer 命中的文本即原关键词,
+                # 无需回查 group 列表(避免把匹配起点的字符索引误当列表下标)。
+                group_hits = [
+                    m.group(0)
+                    for m in pattern.finditer(normalized_text)
+                ]
+                # 去重并保序(同一关键词多处命中只计一次)
+                group_hits = list(dict.fromkeys(group_hits))
                 if group_hits:
                     matched_groups += 1
                     matched_keywords.extend(group_hits)
