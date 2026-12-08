@@ -6,6 +6,7 @@
 import hashlib
 import json
 import time
+from collections import OrderedDict
 from typing import Any, Dict
 from dataclasses import dataclass
 from ..core.logger import logger
@@ -20,17 +21,25 @@ class CacheEntry:
 
 
 class CacheService:
-    """内存缓存服务"""
+    """内存缓存服务
 
-    def __init__(self, default_ttl: int = 3600):
+    用 OrderedDict 充当 LRU:get/set 命中时 move_to_end 刷新顺序,
+    插入超过 max_entries 时弹出最久未用的条目,避免键随时间散逸
+    导致内存无限增长。原先为普通 dict(无序、无上限),本文把逐条放入
+    O(1) 的尾插/复用与 O(1) 的队首弹出收敛为常数级 eviction。
+    """
+
+    def __init__(self, default_ttl: int = 3600, max_entries: int = 10000):
         """
         初始化缓存服务
-        
+
         Args:
             default_ttl: 默认缓存时间（秒）
+            max_entries: 最大缓存条目数,超出按 LRU 淘汰最旧项
         """
-        self._cache: Dict[str, CacheEntry] = {}
+        self._cache: Dict[str, CacheEntry] = OrderedDict()
         self._default_ttl = default_ttl
+        self._max_entries = max_entries
         self._hit_count = 0
         self._miss_count = 0
 
@@ -55,12 +64,14 @@ class CacheService:
             self._miss_count += 1
             return None
 
-        # 检查是否过期
-        if time.time() > entry.expires_at:
+        # 检查是否过期（ttl=0 时应立即过期，故用 >=）
+        if time.time() >= entry.expires_at:
             del self._cache[key]
             self._miss_count += 1
             return None
 
+        # 命中即视为"最近使用",移到队尾维持 LRU 顺序(保证 eviction 淘汰最旧项)
+        self._cache.move_to_end(key)
         self._hit_count += 1
         return entry.value
 
@@ -78,14 +89,23 @@ class CacheService:
             value: 缓存值
             ttl: 缓存时间（秒），None则使用默认值
         """
-        ttl = ttl or self._default_ttl
+        ttl = ttl if ttl is not None else self._default_ttl
         now = time.time()
+
+        # 已存在则复用现有槽位并刷新到队尾,避免重复累积排名
+        if key in self._cache:
+            del self._cache[key]
 
         self._cache[key] = CacheEntry(
             value=value,
             expires_at=now + ttl,
             created_at=now
         )
+        self._cache.move_to_end(key)
+
+        # 超过容量时,从队首淘汰最久未用的条目(保持 O(1) 均摊)
+        while len(self._cache) > self._max_entries:
+            self._cache.popitem(last=False)
 
     def get_or_set(
         self,
