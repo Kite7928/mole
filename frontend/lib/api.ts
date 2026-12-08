@@ -116,6 +116,8 @@ export const API_ENDPOINTS = {
   rssSources: `${API_URL}/api/rss-sources`,
   // 公众号排版预览
   preview: `${API_URL}/api/preview`,
+  // 演示模式（试用即价值，无需登录）
+  demo: `${API_URL}/api/demo`,
 }
 
 // 通用请求封装
@@ -608,6 +610,60 @@ export async function checkPublishCompliance(data: {
   }) as Promise<{ success: boolean; result: PublishComplianceResult }>
 }
 
+// ==================== 演示模式（无需登录） ====================
+
+export interface DemoHotspot {
+  id: number
+  title: string
+  summary: string
+  category: string
+  source_name: string
+  heat_score: number
+  heat_trend: 'up' | 'down' | 'flat'
+  tags: string[]
+}
+
+export interface DemoOverview {
+  mode: 'demo'
+  title: string
+  description: string
+  hotspots: DemoHotspot[]
+  themes: GzhThemeOption[]
+  generation: {
+    mode: 'deterministic'
+    ai_required: boolean
+    note: string
+  }
+}
+
+export interface DemoGenerateResult {
+  hotspot: Pick<DemoHotspot, 'id' | 'title' | 'summary' | 'category' | 'tags'>
+  draft: {
+    markdown: string
+    theme: string
+    html: string
+  }
+  readonly: boolean
+  notice: string
+}
+
+/** 获取演示模式概览（示例热点 + 主题）。无需登录。 */
+export async function getDemoOverview(): Promise<DemoOverview> {
+  return fetchAPI(API_ENDPOINTS.demo + '/overview')
+}
+
+/** 用示例热点 + 本地模板生成演示草稿并按主题渲染（只读）。无需登录。 */
+export async function generateDemoDraft(
+  hotspotId: number,
+  theme: string,
+): Promise<DemoGenerateResult> {
+  return fetchAPI(API_ENDPOINTS.demo + '/generate', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ hotspot_id: hotspotId, theme }),
+  })
+}
+
 // ==================== 类型定义 ====================
 
 export interface TitleResponse {
@@ -635,12 +691,21 @@ export interface ContentResponse {
   }
 }
 
+export interface TitleDemandSignal {
+  hit_words: string[]
+  bonus: number
+  ai_raw_score: number | null
+  source: string
+  trust_level: string
+}
+
 export interface TitleScoreResponse {
   score: number
   click_rate: number
   analysis: string
   dimensions: Record<string, number>
   suggestions: string[]
+  demand_signal?: TitleDemandSignal | null
 }
 
 export interface SensitiveWordMatch {
