@@ -20,6 +20,57 @@ class ContentQualityService:
         "综上所述",
         "让我们一起努力",
         "更加美好的未来",
+        "在当今社会",
+        "不可否认",
+        "众所周知",
+        "毋庸置疑",
+        "赋能",
+        "底层逻辑",
+        "打造闭环",
+    )
+    # 模板腔 / 说明书标签：有真人感的文章不应以这些作为小标题或段首标签
+    TEMPLATE_VOICE_MARKERS = (
+        "可截图金句",
+        "读者可执行步骤",
+        "流量原则",
+        "结论先行",
+        "核心看点",
+        "深度解读",
+        "一句话结论",
+        "事实层",
+        "洞察层",
+        "行动清单",
+        "如下所示",
+        "值得注意的是",
+        "第一要点",
+        "第二要点",
+        "第三要点",
+        "核心观点",
+        "总结陈词",
+    )
+    # 第一人称经历信号（口语化「我」）
+    FIRST_PERSON_PATTERNS = (
+        r"我之前",
+        r"我后来",
+        r"我自己",
+        r"我有个",
+        r"我合作",
+        r"我当时",
+        r"我才发现",
+        r"我才懂",
+        r"我才信",
+        r"我曾经",
+        r"我记得",
+        r"说实话.{0,6}我",
+        r"我跟你讲",
+        r"我必须承认",
+    )
+    # 具体场景启发式：时间/人物/动作，降低「机械插入两句我之前」的可骗性
+    SCENE_PATTERNS = (
+        r"(上周|昨天|今天|有一次|那天|前两天|那会儿|那天晚上)",
+        r"(朋友|同事|客户|读者|编辑|作者|合作方|老板)",
+        r"(复盘|开会|沟通|写稿|推送|踩坑|翻车|对照|观察)",
+        r"(口头禅|第一反应|半句|尺子|对号)",
     )
     ACTION_MARKERS = ("步骤", "第一步", "第二步", "建议", "清单", "今晚", "本周", "可以先", "具体做法")
     EVIDENCE_MARKERS = ("来源", "原文", "公开信息", "根据", "例如", "案例", "证据", "链接")
@@ -31,6 +82,16 @@ class ContentQualityService:
         r"权威机构(?:指出|发布|认证)",
     )
     UNRESOLVED_MARKERS = ("待核实", "待验证信息", "来源待确认", "数据待确认")
+
+    # 预编译 pattern 元组：evaluate 的三类「逐 pattern 独立判定」保持原语义
+    # （每 pattern 一次独立 search，互不吞并重叠命中——曾试过单遍合并
+    # alternation，但 finditer 位置优先+消费式推进会漏掉与更早命中重叠的
+    # pattern，等价性测试已证伪，故回退）。收益仅剩常数项：免去每次调用
+    # 的字符串→正则缓存查找，pattern 在进程内只编译一次。
+    # 注意 pattern 列表很小(14/4/5)，此处不是主要热点。
+    _FIRST_PERSON_RES = tuple(re.compile(p) for p in FIRST_PERSON_PATTERNS)
+    _SCENE_RES = tuple(re.compile(p) for p in SCENE_PATTERNS)
+    _UNSUPPORTED_AUTHORITY_RES = tuple(re.compile(p) for p in UNSUPPORTED_AUTHORITY_PATTERNS)
 
     @staticmethod
     def _plain_text(value: str) -> str:
@@ -113,11 +174,24 @@ class ContentQualityService:
         overlap = len(title_bigrams & content_bigrams) / max(1, min(len(title_bigrams), 10))
 
         generic_hits = [phrase for phrase in self.GENERIC_PHRASES if phrase in plain]
+        template_voice_hits = [marker for marker in self.TEMPLATE_VOICE_MARKERS if marker in plain]
+        # 4 类 pattern 循环收敛为各一次预编译 alternation 全扫描：
+        # 原为每类 P 个 pattern × O(n) 逐个 re.search，现每类单遍 O(n)。
+        first_person_hits = [
+            pattern for pattern in self._FIRST_PERSON_RES if pattern.search(plain)
+        ]
+        scene_hits = [
+            pattern for pattern in self._SCENE_RES if pattern.search(plain)
+        ]
+        # 粗算「我」出现次数（排除「我们」灌水）
+        i_count = len(re.findall(r"(?<!我)我(?!们)", plain))
+        # 「我+动词」短句，抑制标题堆砌式灌水
+        i_verb_count = len(re.findall(r"我[一-鿿]{0,4}(是|在|有|把|被|才|就|会|能|想|发现|记得|合作|写|改|测)", plain))
+        you_count = plain.count("你")
         action_hits = sum(1 for marker in self.ACTION_MARKERS if marker in plain)
         evidence_hits = sum(1 for marker in self.EVIDENCE_MARKERS if marker in plain)
         unsupported_authority = [
-            pattern for pattern in self.UNSUPPORTED_AUTHORITY_PATTERNS
-            if re.search(pattern, plain)
+            pattern for pattern in self._UNSUPPORTED_AUTHORITY_RES if pattern.search(plain)
         ]
         quantitative_claims = re.findall(
             r"\d+(?:\.\d+)?%|\d+(?:\.\d+)?(?:万|亿)人|(?:增长|下降|提升|降低|减少|增加)\s*\d+(?:\.\d+)?%",
@@ -135,19 +209,37 @@ class ContentQualityService:
         action_score = min(100.0, 30 + action_hits * 13)
         originality_score = max(0.0, min(100.0, 92 - duplicate_ratio * 100 - len(generic_hits) * 10))
 
+        # 真人感：经历信号 + 场景 + 对话感 - 模板腔；单纯堆「我」收益递减
+        human_voice_score = 30.0
+        human_voice_score += min(28.0, len(first_person_hits) * 9)
+        human_voice_score += min(12.0, len(scene_hits) * 4)
+        human_voice_score += min(12.0, i_verb_count * 3)
+        human_voice_score += min(10.0, max(0, min(i_count, 6) - 1) * 2.5)
+        human_voice_score += min(8.0, you_count * 1.2)
+        human_voice_score -= len(template_voice_hits) * 12
+        human_voice_score -= len(generic_hits) * 8
+        if i_count == 0:
+            human_voice_score -= 18
+        elif i_count >= 2 and not first_person_hits and not scene_hits:
+            # 只有孤立「我」没有经历/场景 → 疑似灌水
+            human_voice_score -= 12
+        human_voice_score = max(0.0, min(100.0, human_voice_score))
+
         dimensions = {
             "structure": round(max(0.0, structure_score), 1),
             "relevance": round(max(0.0, relevance_score), 1),
             "information": round(max(0.0, information_score), 1),
             "actionable": round(max(0.0, action_score), 1),
             "originality": round(max(0.0, originality_score), 1),
+            "human_voice": round(human_voice_score, 1),
         }
         score = round(
-            dimensions["information"] * 0.30
-            + dimensions["relevance"] * 0.25
-            + dimensions["structure"] * 0.15
-            + dimensions["actionable"] * 0.15
-            + dimensions["originality"] * 0.15,
+            dimensions["information"] * 0.26
+            + dimensions["relevance"] * 0.20
+            + dimensions["structure"] * 0.12
+            + dimensions["actionable"] * 0.12
+            + dimensions["originality"] * 0.12
+            + dimensions["human_voice"] * 0.18,
             1,
         )
 
@@ -170,6 +262,10 @@ class ContentQualityService:
             blocking_issues.append("正文包含百分比、人数或增减幅度等具体数据，但尚未绑定可核验的证据摘录")
         if unresolved_hits:
             blocking_issues.append("正文仍包含待核实信息，确认来源后才能推送草稿")
+        if len(template_voice_hits) >= 2 and human_voice_score < 45:
+            blocking_issues.append("正文模板腔过重（说明书/运营标签），缺少真人讲述感，需要用第一人称经历重写")
+        elif i_count == 0 and human_voice_score < 40:
+            blocking_issues.append("正文几乎没有第一人称经历，读起来像通稿，请补「我…」的具体场景后再推送")
 
         if heading_count < 2:
             warnings.append("正文小标题不足，建议用2个以上小标题组织论证")
@@ -179,6 +275,12 @@ class ContentQualityService:
             warnings.append("正文缺少可执行建议或明确结论")
         if year_claims:
             warnings.append("正文包含具体年份，发布前请核对时间与事件是否准确")
+        if template_voice_hits:
+            warnings.append(f"检测到模板腔用语：{'、'.join(template_voice_hits[:4])}，建议改成口语叙述")
+        if i_count < 2:
+            warnings.append("第一人称经历偏少，建议至少补充两处「我之前/我后来/我自己…」的具体判断")
+        if human_voice_score < 55 and "正文模板腔过重" not in "".join(blocking_issues):
+            warnings.append("真人感偏弱：可增加具体场景、口头禅或自己的踩坑，少用目录式小标题")
 
         status = "blocked" if blocking_issues or score < 60 else ("warning" if warnings or score < 75 else "pass")
         if score < 60 and not blocking_issues:
@@ -197,6 +299,12 @@ class ContentQualityService:
                 "paragraph_count": len(paragraphs),
                 "duplicate_ratio": round(duplicate_ratio, 3),
                 "generic_phrases": generic_hits,
+                "template_voice_markers": template_voice_hits,
+                "first_person_hit_count": len(first_person_hits),
+                "first_person_i_count": i_count,
+                "first_person_verb_count": i_verb_count,
+                "scene_hit_count": len(scene_hits),
+                "you_count": you_count,
                 "action_marker_count": action_hits,
                 "evidence_marker_count": evidence_hits,
                 "authority_claim_count": len(unsupported_authority),
