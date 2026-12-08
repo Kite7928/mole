@@ -12,8 +12,10 @@ from sqlalchemy import select, desc
 
 from ..core.database import get_db
 from ..core.logger import logger
+from ..models.content_pipeline import Source
 from ..models.rss_source import RssSource as RssSourceModel
 from ..services.news_fetcher import news_fetcher_service
+from ..services.source_service import SourceValidationError, source_service
 
 router = APIRouter()
 
@@ -277,10 +279,12 @@ async def create_rss_source(
         )
 
         db.add(new_source)
+        await db.flush()
+        await source_service.sync_rss_source(db, new_source)
         await db.commit()
         await db.refresh(new_source)
 
-        logger.info(f"创建RSS源成功: {source.name} ({source.url})")
+        logger.info("创建RSS源成功 source_id=%s", new_source.id)
 
         # 将 SQLAlchemy 对象转换为 Pydantic 模型
         source_data = RssSourceResponse.model_validate(new_source)
@@ -293,9 +297,12 @@ async def create_rss_source(
 
     except HTTPException:
         raise
+    except SourceValidationError as exc:
+        await db.rollback()
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as e:
         await db.rollback()
-        logger.error(f"创建RSS源失败: {str(e)}")
+        logger.error("创建RSS源失败", exc_info=True)
         raise HTTPException(status_code=500, detail=f"创建RSS源失败: {str(e)}")
 
 
@@ -360,6 +367,9 @@ async def import_preset_sources(
             imported_names.append(new_source.name)
             existing_by_url[normalized_url] = new_source
 
+        await db.flush()
+        for rss_source in existing_by_url.values():
+            await source_service.sync_rss_source(db, rss_source)
         await db.commit()
 
         logger.info(
@@ -379,9 +389,12 @@ async def import_preset_sources(
 
     except HTTPException:
         raise
+    except SourceValidationError as exc:
+        await db.rollback()
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as e:
         await db.rollback()
-        logger.error(f"导入预设RSS源失败: {str(e)}")
+        logger.error("导入预设RSS源失败", exc_info=True)
         raise HTTPException(status_code=500, detail=f"导入预设RSS源失败: {str(e)}")
 
 
@@ -473,10 +486,12 @@ async def update_rss_source(
         for field, value in update_data.items():
             setattr(source, field, value)
 
+        await db.flush()
+        await source_service.sync_rss_source(db, source)
         await db.commit()
         await db.refresh(source)
 
-        logger.info(f"更新RSS源成功: {source.name}")
+        logger.info("更新RSS源成功 source_id=%s", source.id)
 
         # 将 SQLAlchemy 对象转换为 Pydantic 模型
         source_data = RssSourceResponse.model_validate(source)
@@ -489,9 +504,12 @@ async def update_rss_source(
 
     except HTTPException:
         raise
+    except SourceValidationError as exc:
+        await db.rollback()
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as e:
         await db.rollback()
-        logger.error(f"更新RSS源失败: {str(e)}")
+        logger.error("更新RSS源失败", exc_info=True)
         raise HTTPException(status_code=500, detail=f"更新RSS源失败: {str(e)}")
 
 
@@ -519,10 +537,17 @@ async def delete_rss_source(
         if not source:
             raise HTTPException(status_code=404, detail="RSS源不存在")
 
+        trusted_source = await db.scalar(
+            select(Source).where(Source.legacy_rss_source_id == source.id)
+        )
+        if trusted_source:
+            trusted_source.is_active = False
+            trusted_source.legacy_rss_source_id = None
+
         await db.delete(source)
         await db.commit()
 
-        logger.info(f"删除RSS源成功: {source.name}")
+        logger.info("删除RSS源成功 source_id=%s", source_id)
 
         return {
             "success": True,
@@ -633,14 +658,28 @@ async def fetch_from_rss_source(
         if not source:
             raise HTTPException(status_code=404, detail="RSS源不存在或已禁用")
 
-        # 抓取新闻
+        # A configured subscription is the allowlisted boundary for all material it produces.
+        trusted_source = await source_service.sync_rss_source(db, source)
         from ..models.news import NewsItem
         news_items = await news_fetcher_service.fetch_from_custom_source(source, limit)
 
-        # 保存到数据库
         saved_count = 0
+        candidate_count = 0
         for item in news_items:
-            # 检查是否已存在
+            try:
+                _, deduplicated = await source_service.ingest_rss(
+                    db,
+                    source_id=trusted_source.id,
+                    url=item.url,
+                    title=item.title,
+                    summary=item.summary,
+                    commit=False,
+                )
+                if not deduplicated:
+                    candidate_count += 1
+            except SourceValidationError:
+                logger.warning("跳过无效RSS候选 source_id=%s", source.id)
+
             existing = await db.execute(
                 select(NewsItem).where(NewsItem.url == item.url)
             )
@@ -648,25 +687,31 @@ async def fetch_from_rss_source(
                 db.add(item)
                 saved_count += 1
 
-        await db.commit()
-
-        # 更新抓取统计
         source.fetch_count += 1
         source.last_fetched_at = datetime.now()
         source.last_error = None
         await db.commit()
 
-        logger.info(f"从RSS源 {source.name} 抓取了 {saved_count} 条新闻")
+        logger.info(
+            "RSS源抓取完成 source_id=%s saved_news=%s created_candidates=%s",
+            source.id,
+            saved_count,
+            candidate_count,
+        )
 
         return {
             "success": True,
-            "message": f"成功抓取 {saved_count} 条新闻",
+            "message": f"成功抓取 {saved_count} 条新闻，新增 {candidate_count} 个候选",
             "count": saved_count,
+            "candidate_count": candidate_count,
             "source_name": source.name
         }
 
     except HTTPException:
         raise
+    except SourceValidationError as exc:
+        await db.rollback()
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as e:
         await db.rollback()
 

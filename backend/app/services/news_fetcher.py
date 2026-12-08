@@ -18,10 +18,16 @@ class NewsFetcherService:
     """热点新闻抓取服务 - 扩展版（官方源 + RSSHub + 自定义源）"""
 
     def __init__(self):
-        self.http_client = httpx.AsyncClient(timeout=30.0, follow_redirects=True)
+        # 单次请求超时收敛到 10 秒:连接 5 秒 + 读取 10 秒。
+        # 原 30 秒在国内直连境外/慢速 RSS 时会被 2 次重试放大到 60 秒,
+        # 叠加 RSSHub 回退后单源可达 120 秒,远超前端超时。
+        self.http_client = httpx.AsyncClient(
+            timeout=httpx.Timeout(10.0, connect=5.0),
+            follow_redirects=True,
+            trust_env=settings.RSS_FETCH_TRUST_ENV,
+        )
         self.rss_fetch_retries = max(1, int(settings.RSS_FETCH_RETRIES))
         self.rss_fetch_retry_delay = max(0.2, float(settings.RSS_FETCH_RETRY_DELAY))
-        self.rsshub_base_url = (settings.RSSHUB_BASE_URL or "").strip().rstrip("/")
 
         # 官方 RSS 源（优先直连，失败后可回退 RSSHub）
         self.sources = {
@@ -66,22 +72,28 @@ class NewsFetcherService:
         # 扩展源（可配置原生 RSS URL 或 RSSHub 路由）
         self.extended_sources: Dict[str, Dict[str, Any]] = {}
 
+    @property
+    def rsshub_base_url(self) -> str:
+        """始终读取进程内最新配置（设置页可热更新）。"""
+        return (settings.RSSHUB_BASE_URL or "").strip().rstrip("/")
+
     def _resolve_rss_url(self, raw_url: str) -> str:
         """解析 RSS 地址，支持 http(s) URL、rsshub:// 路由、/path 路由。"""
         url = (raw_url or "").strip()
         if not url:
             return ""
 
+        base = self.rsshub_base_url
         if url.startswith("rsshub://"):
-            if not self.rsshub_base_url:
+            if not base:
                 raise ValueError("RSSHUB_BASE_URL 未配置，无法解析 rsshub:// 路由")
             path = url.replace("rsshub://", "", 1)
-            return f"{self.rsshub_base_url}/{path.lstrip('/')}"
+            return f"{base}/{path.lstrip('/')}"
 
         if url.startswith("/"):
-            if not self.rsshub_base_url:
+            if not base:
                 raise ValueError("RSSHUB_BASE_URL 未配置，无法解析相对 RSSHub 路由")
-            return f"{self.rsshub_base_url}{url}"
+            return f"{base}{url}"
 
         return url
 
@@ -91,7 +103,6 @@ class NewsFetcherService:
         if not resolved_url:
             return None
 
-        last_error = "未知错误"
         for attempt in range(1, self.rss_fetch_retries + 1):
             try:
                 response = await self.http_client.get(resolved_url)
@@ -103,17 +114,13 @@ class NewsFetcherService:
                 if entries:
                     return feed
 
-                last_error = "RSS返回0条内容"
-
-            except Exception as e:
-                last_error = str(e)
+            except Exception:
+                pass
 
             if attempt < self.rss_fetch_retries:
                 await asyncio.sleep(self.rss_fetch_retry_delay * attempt)
 
-        logger.warning(
-            f"RSS抓取失败 source={source_name} url={resolved_url} retries={self.rss_fetch_retries} error={last_error}"
-        )
+        logger.warning("RSS抓取失败 source=%s retries=%s", source_name, self.rss_fetch_retries)
         return None
 
     def _extract_cover_image(self, entry: Any) -> Optional[str]:
@@ -198,7 +205,7 @@ class NewsFetcherService:
         try:
             source_info = self.sources.get(source)
             if not source_info:
-                logger.warning(f"不支持的新闻源: {source}")
+                logger.warning("不支持的新闻源")
                 return []
 
             source_type = source_info.get("type")
@@ -206,11 +213,11 @@ class NewsFetcherService:
             if source_type == "rss":
                 return await self._fetch_from_rss(source, limit)
 
-            logger.warning(f"不支持的新闻源类型: {source_type}")
+            logger.warning("不支持的新闻源类型")
             return []
 
-        except Exception as e:
-            logger.error(f"从 {source} 抓取新闻失败: {str(e)}")
+        except Exception:
+            logger.error("新闻抓取失败")
             return []
 
     async def fetch_all_news(self, limit_per_source: int = 10) -> List[NewsItem]:
@@ -232,7 +239,7 @@ class NewsFetcherService:
             if isinstance(result, list):
                 all_news.extend(result)
             elif isinstance(result, Exception):
-                logger.error(f"抓取任务失败: {str(result)}")
+                logger.error("抓取任务失败")
 
         # 按热度排序
         all_news.sort(key=lambda x: x.hot_score or 0, reverse=True)
@@ -269,8 +276,7 @@ class NewsFetcherService:
 
                 if news_items:
                     if index > 0:
-                        resolved_url = self._resolve_rss_url(candidate_url)
-                        logger.info(f"源 {source_info['name']} 已启用RSSHub回退: {resolved_url}")
+                        logger.info("源 %s 已启用RSSHub回退", source_info["name"])
 
                     logger.info(f"从 {source_info['name']} 抓取了 {len(news_items)} 条新闻")
                     return news_items
@@ -278,8 +284,8 @@ class NewsFetcherService:
             logger.warning(f"源 {source_info['name']} 抓取失败，直连与回退均未命中有效内容")
             return []
 
-        except Exception as e:
-            logger.error(f"从 {source} RSS抓取失败: {str(e)}")
+        except Exception:
+            logger.error("RSS新闻抓取失败")
             return []
 
     def _calculate_hot_score(self, published_at: datetime) -> float:
@@ -350,8 +356,8 @@ class NewsFetcherService:
                     select(RssSourceModel).where(RssSourceModel.is_active == True)
                 )
                 return result.scalars().all()
-        except Exception as e:
-            logger.error(f"获取自定义RSS源失败: {str(e)}")
+        except Exception:
+            logger.error("获取自定义RSS源失败")
             return []
 
     async def fetch_from_extended_source(self, source_id: str, limit: int = 20) -> List[NewsItem]:
@@ -368,12 +374,12 @@ class NewsFetcherService:
         try:
             source_info = self.extended_sources.get(source_id)
             if not source_info:
-                logger.warning(f"不支持的扩展源: {source_id}")
+                logger.warning("不支持的扩展源")
                 return []
 
             rss_url = source_info.get("rss_url")
             if not rss_url:
-                logger.warning(f"扩展源 {source_id} 没有配置RSS地址")
+                logger.warning("扩展源没有配置RSS地址")
                 return []
 
             feed = await self._fetch_feed_with_retry(rss_url, source_info["name"])
@@ -391,8 +397,8 @@ class NewsFetcherService:
             logger.info(f"从扩展源 {source_info['name']} 抓取了 {len(news_items)} 条新闻")
             return news_items
 
-        except Exception as e:
-            logger.error(f"从扩展源 {source_id} 抓取失败: {str(e)}")
+        except Exception:
+            logger.error("扩展RSS源抓取失败")
             return []
 
     async def fetch_from_custom_source(self, custom_source: RssSourceModel, limit: int = 20) -> List[NewsItem]:
@@ -428,9 +434,9 @@ class NewsFetcherService:
             logger.info(f"从自定义源 {custom_source.name} 抓取了 {len(news_items)} 条新闻")
             return news_items
 
-        except Exception as e:
-            logger.error(f"从自定义源 {custom_source.name} 抓取失败: {str(e)}")
-            custom_source.last_error = str(e)[:500]
+        except Exception:
+            logger.error("自定义RSS源抓取失败")
+            custom_source.last_error = "抓取失败"
             return []
 
     async def fetch_all_news_extended(self, limit_per_source: int = 10, include_custom: bool = True) -> List[NewsItem]:
@@ -464,8 +470,14 @@ class NewsFetcherService:
         if not tasks:
             return []
 
-        # 执行所有任务
-        results = await asyncio.gather(*[task[2] for task in tasks], return_exceptions=True)
+        # 执行所有任务:每源包一层总超时,避免单个慢源拖垮整体刷新。
+        # 单源上限 = 10s 超时 × 2 次重试 + 回退一次 ≈ 25s 足够。
+        async def _guard(coro):
+            return await asyncio.wait_for(coro, timeout=25.0)
+
+        results = await asyncio.gather(
+            *[_guard(task[2]) for task in tasks], return_exceptions=True
+        )
 
         # 处理结果
         for i, result in enumerate(results):
@@ -474,7 +486,7 @@ class NewsFetcherService:
                 all_news.extend(result)
                 logger.info(f"{source_type} 源 {source_id} 抓取成功，获取 {len(result)} 条")
             elif isinstance(result, Exception):
-                logger.error(f"{source_type} 源 {source_id} 抓取失败: {str(result)}")
+                logger.error("抓取任务失败 source_type=%s source_id=%s", source_type, source_id)
 
         # 按热度排序
         all_news.sort(key=lambda x: x.hot_score or 0, reverse=True)
