@@ -1,0 +1,206 @@
+# M2 行为模型
+model_type: BEHAVIOR
+version: "1.0"
+domain: "公众号内容工作台"
+
+behaviors:
+  - id: Hotspot_FetchCron
+    name: 定时抓取热点
+    funcId: FUNC-01
+    ownerEntity: AGG-HOTSPOT-001
+    behaviorType: COMMAND
+    triggerType: SYSTEM
+    requiredPermissions: [PERM-HOTSPOT-CRON]
+    appliedRules: [R-01, R-02]
+    syncTriggers:
+      - { target: HotspotTrend_UpsertHour, via: L-02 }
+
+  - id: Hotspot_Refresh
+    name: 手动刷新热点
+    funcId: FUNC-02
+    ownerEntity: AGG-HOTSPOT-001
+    triggerType: USER_ACTION
+    requiredPermissions: [PERM-HOTSPOT-REFRESH]
+    appliedRules: [R-01]
+
+  - id: Hotspot_QueryWritable
+    name: 今日可写列表
+    funcId: Q-01
+    queryReportRef: REP-01
+    ownerEntity: AGG-HOTSPOT-001
+    behaviorType: QUERY
+    triggerType: USER_ACTION
+    requiredPermissions: [PERM-HOTSPOT-QUERY]
+
+  - id: Article_CreateFromHotspot
+    name: 热点一键成稿
+    funcId: FUNC-05
+    ownerEntity: AGG-ARTICLE-001
+    triggerType: USER_ACTION
+    requiredPermissions: [PERM-ARTICLE-CREATE]
+    appliedRules: [R-03, R-12]
+    syncTriggers:
+      - { target: ArticleVersion_AppendIfChanged, via: L-04 }
+
+  - id: Article_GenerateWorkbench
+    name: 写作台生成正文
+    funcId: FUNC-06
+    ownerEntity: AGG-ARTICLE-001
+    triggerType: USER_ACTION
+    requiredPermissions: [PERM-ARTICLE-CREATE]
+
+  - id: Article_StreamGenerate
+    name: 流式生成草稿
+    funcId: FUNC-07
+    ownerEntity: AGG-ARTICLE-001
+    triggerType: USER_ACTION
+    appliedRules: [R-04]
+    requiredPermissions: [PERM-ARTICLE-CREATE]
+
+  - id: Article_Polish
+    name: 润色
+    funcId: FUNC-08
+    ownerEntity: AGG-ARTICLE-001
+    triggerType: USER_ACTION
+    requiredPermissions: [PERM-ARTICLE-EDIT]
+
+  - id: Article_Save
+    name: 保存/更新文章
+    funcId: FUNC-09
+    ownerEntity: AGG-ARTICLE-001
+    triggerType: USER_ACTION
+    appliedRules: [R-15]
+    requiredPermissions: [PERM-ARTICLE-EDIT]
+    syncTriggers:
+      - { target: ArticleVersion_AppendIfChanged, via: L-04 }
+
+  - id: ArticleVersion_AppendIfChanged
+    name: 指纹变更追加版本
+    ownerEntity: AGG-ARTICLE-001
+    triggerType: SYSTEM
+
+  - id: ImageJob_AutoGenerate
+    name: 推草稿前自动配图
+    funcId: FUNC-10
+    ownerEntity: AGG-IMAGE-JOB-001
+    triggerType: SYSTEM
+    appliedRules: [R-10, R-11]
+    requiredPermissions: [PERM-IMAGE-GENERATE]
+    syncTriggers:
+      - { target: Article_WriteCoverAndInline, via: L-05 }
+
+  - id: Article_WriteCoverAndInline
+    name: 回写封面与插图
+    ownerEntity: AGG-ARTICLE-001
+    triggerType: SYSTEM
+
+  - id: ImageJob_RegenerateOne
+    name: 重生成单张配图
+    funcId: FUNC-11
+    ownerEntity: AGG-IMAGE-JOB-001
+    triggerType: USER_ACTION
+    requiredPermissions: [PERM-IMAGE-GENERATE]
+
+  - id: Article_QualityCheck
+    name: 推草稿前质检
+    funcId: FUNC-12
+    ownerEntity: AGG-ARTICLE-001
+    triggerType: SYSTEM
+    appliedRules: [R-05, R-16]
+    requiredPermissions: [PERM-QUALITY-GATE]
+
+  - id: Article_ConfirmSensitiveReplace
+    name: 敏感词确认替换
+    funcId: FUNC-13
+    ownerEntity: AGG-ARTICLE-001
+    triggerType: USER_ACTION
+    appliedRules: [R-06]
+    requiredPermissions: [PERM-ARTICLE-PUBLISH-DRAFT]
+
+  - id: Article_RenderTheme
+    name: 应用主题生成微信 HTML
+    funcId: FUNC-14
+    ownerEntity: AGG-ARTICLE-001
+    triggerType: SYSTEM
+    requiredPermissions: [PERM-THEME-RENDER]
+
+  - id: Article_PublishWechatDraft
+    name: 推送微信草稿
+    funcId: FUNC-15
+    ownerEntity: AGG-ARTICLE-001
+    triggerType: USER_ACTION
+    preconditions:
+      - "R-05 R-06 R-07 R-08 门禁通过或当次确认降级"
+    appliedRules: [R-05, R-06, R-07, R-08, R-09, R-14]
+    requiredPermissions: [PERM-ARTICLE-PUBLISH-DRAFT]
+    syncTriggers:
+      - { target: Article_WriteWechatDraftId, via: L-07 }
+
+  - id: Article_WriteWechatDraftId
+    name: 回写微信草稿ID
+    ownerEntity: AGG-ARTICLE-001
+    triggerType: SYSTEM
+    notes: 微信已成功时禁止再创建；回写失败须对账补偿
+
+  - id: ImageJob_UploadWechatMedia
+    name: 上传配图到微信素材
+    funcId: FUNC-16
+    ownerEntity: AGG-IMAGE-JOB-001
+    triggerType: SYSTEM
+    requiredPermissions: [PERM-WECHAT-MEDIA-UPLOAD]
+
+  - id: Config_SaveCredentials
+    name: 配置凭据
+    funcId: FUNC-17
+    ownerEntity: AGG-CREDENTIAL-001
+    triggerType: USER_ACTION
+    appliedRules: [R-13]
+    requiredPermissions: [PERM-CONFIG-WRITE]
+
+  - id: RssSource_Maintain
+    name: 管理 RSS 源
+    funcId: FUNC-18
+    ownerEntity: AGG-RSS-001
+    triggerType: USER_ACTION
+    requiredPermissions: [PERM-CONFIG-WRITE]
+
+  - id: HotspotTrend_UpsertHour
+    name: 整点趋势聚合
+    ownerEntity: AGG-TREND-001
+    triggerType: SYSTEM
+
+  - id: Article_QueryList
+    name: 草稿箱列表
+    funcId: Q-02
+    queryReportRef: REP-02
+    behaviorType: QUERY
+    ownerEntity: AGG-ARTICLE-001
+    triggerType: USER_ACTION
+  - id: Article_QueryDetail
+    name: 文章详情
+    funcId: Q-03
+    queryReportRef: REP-03
+    behaviorType: QUERY
+    ownerEntity: AGG-ARTICLE-001
+    triggerType: USER_ACTION
+  - id: Article_Search
+    name: 全文搜索
+    funcId: Q-04
+    queryReportRef: REP-04
+    behaviorType: QUERY
+    ownerEntity: AGG-ARTICLE-001
+    triggerType: USER_ACTION
+  - id: Hotspot_QueryTrend
+    name: 热点趋势
+    funcId: Q-05
+    queryReportRef: REP-05
+    behaviorType: QUERY
+    ownerEntity: AGG-TREND-001
+    triggerType: USER_ACTION
+  - id: Config_QueryReadiness
+    name: 就绪检查
+    funcId: Q-06
+    queryReportRef: REP-06
+    behaviorType: QUERY
+    ownerEntity: AGG-ADMIN-001
+    triggerType: USER_ACTION

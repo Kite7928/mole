@@ -1,0 +1,39 @@
+# M5 主体模型
+model_type: ACTOR
+version: "1.0"
+domain: "公众号内容工作台"
+
+actors:
+  - actorId: ACTOR-ADMIN
+    name: 管理员
+    actorType: HUMAN
+    roles: [ROLE-01]
+  - actorId: ACTOR-SYSTEM
+    name: 系统自动执行主体
+    actorType: SYSTEM
+    roles: [ROLE-02]
+
+roles:
+  - roleId: ROLE-01
+    name: 管理员
+    permissions:
+      - PERM-HOTSPOT-REFRESH
+      - PERM-HOTSPOT-QUERY
+      - PERM-ARTICLE-CREATE
+      - PERM-ARTICLE-EDIT
+      - PERM-ARTICLE-PUBLISH-DRAFT
+      - PERM-IMAGE-GENERATE
+      - PERM-CONFIG-WRITE
+      - PERM-QUERY-ALL
+  - roleId: ROLE-02
+    name: 系统
+    permissions:
+      - PERM-HOTSPOT-CRON
+      - PERM-IMAGE-GENERATE
+      - PERM-QUALITY-GATE
+      - PERM-THEME-RENDER
+      - PERM-WECHAT-MEDIA-UPLOAD
+
+notes: |
+  无 ROLE-03 访客。Demo 未登录只读，禁止写文章。
+  已入队配图任务不因管理员 Cookie 过期而取消。

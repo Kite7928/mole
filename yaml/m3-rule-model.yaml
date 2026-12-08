@@ -1,0 +1,84 @@
+# M3 规则模型（跨对象/跨行为/可复用；属性级 REF 不在此重复）
+model_type: RULE
+version: "1.0"
+domain: "公众号内容工作台"
+
+rules:
+  - id: R-01
+    name: 热点幂等与软下线
+    ruleType: VALIDATION
+    description: (source,title) upsert；同轮未再现且该源有数据则 is_active=False；整源失败不下线
+    reusedBy: [Hotspot_FetchCron, Hotspot_Refresh]
+  - id: R-02
+    name: 跨源热度归一
+    ruleType: DERIVATION
+    description: heatScore 0-100；排序 heatScore 优先
+    reusedBy: [Hotspot_FetchCron, Hotspot_QueryWritable]
+  - id: R-03
+    name: 成稿默认古典滤镜
+    ruleType: POLICY
+    description: FUNC-05 默认 style=classic
+    reusedBy: [Article_CreateFromHotspot]
+  - id: R-04
+    name: 流式无写后质检
+    ruleType: POLICY
+    description: FUNC-07 不嵌质检；FUNC-15 前必须 FUNC-12
+    reusedBy: [Article_StreamGenerate, Article_PublishWechatDraft]
+  - id: R-05
+    name: 质检 blocking 门
+    ruleType: VALIDATION
+    description: qualityCheckStatus==blocked 则阻断推草稿
+    reusedBy: [Article_PublishWechatDraft]
+  - id: R-06
+    name: 敏感词确认门
+    ruleType: VALIDATION
+    description: 未确认替换则阻断推草稿
+    reusedBy: [Article_PublishWechatDraft]
+  - id: R-07
+    name: 封面门
+    ruleType: VALIDATION
+    description: 无封面默认阻断；仅当次确认可降级并记审计
+    reusedBy: [Article_PublishWechatDraft]
+  - id: R-08
+    name: 微信凭据门
+    ruleType: VALIDATION
+    description: 凭据缺失 fail-closed
+    reusedBy: [Article_PublishWechatDraft]
+  - id: R-09
+    name: 草稿幂等
+    ruleType: POLICY
+    description: wechatDraftId 已存在则复用，禁止再创建
+    reusedBy: [Article_PublishWechatDraft]
+  - id: R-10
+    name: 配图保底张数
+    ruleType: POLICY
+    expression: "count >= AUTO_IMAGE_MIN_COUNT"
+    description: 默认 4（封面+3）；已有图跳过
+    reusedBy: [ImageJob_AutoGenerate]
+  - id: R-11
+    name: 配图回写文章
+    ruleType: DERIVATION
+    reusedBy: [ImageJob_AutoGenerate]
+  - id: R-12
+    name: 成稿标记热点已用
+    ruleType: DERIVATION
+    reusedBy: [Article_CreateFromHotspot]
+  - id: R-13
+    name: 密钥不回显
+    ruleType: POLICY
+    reusedBy: [Config_SaveCredentials]
+  - id: R-14
+    name: 禁止系统群发
+    ruleType: POLICY
+    description: 不提供正式发布接口
+    reusedBy: [Article_PublishWechatDraft]
+  - id: R-15
+    name: 已推送后改稿回退
+    ruleType: POLICY
+    description: published 改正文 → draft 并清空 wechatDraftId
+    reusedBy: [Article_Save]
+  - id: R-16
+    name: 真人声线质检
+    ruleType: VALIDATION
+    description: 模板腔/无第一人称可 warning 或 block
+    reusedBy: [Article_QualityCheck]

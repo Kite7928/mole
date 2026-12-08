@@ -1,0 +1,77 @@
+# MU UI 模型 — 对齐现网 4 入口
+model_type: UI
+version: "1.0"
+domain: "公众号内容工作台"
+
+application:
+  name: 启星
+  menus:
+    - menuId: menu-hotspots
+      name: 今日可写
+      screenRef: SCR-01
+    - menuId: menu-workbench
+      name: 写作台
+      screenRef: SCR-02
+    - menuId: menu-articles
+      name: 草稿箱
+      screenRef: SCR-03
+    - menuId: menu-settings
+      name: 设置
+      screenRef: SCR-04
+      children:
+        - menuId: menu-rss
+          name: RSS源
+          screenRef: SCR-05
+
+screens:
+  - screenId: SCR-01
+    name: 今日可写
+    screenType: LIST_QUERY
+    path: /hotspots
+    actions:
+      - { actionId: btnRefresh, actionType: BUTTON, behaviorRef: Hotspot_Refresh }
+      - { actionId: btnWrite, actionType: BUTTON, behaviorRef: Article_CreateFromHotspot }
+      - { actionId: btnLater, actionType: BUTTON, notes: 仅前端 localStorage }
+    queryRef: Hotspot_QueryWritable
+    layout: |
+      来源筛选 + 刷新 | 热点表（可写分计算列）| 趋势折叠 REP-05
+
+  - screenId: SCR-02
+    name: 写作台
+    screenType: MASTER_DETAIL_FORM
+    path: /articles/create
+    notes: 生成与编辑同一屏；无审批双按钮
+    actions:
+      - { actionId: btnGen, actionType: BUTTON, behaviorRef: Article_GenerateWorkbench }
+      - { actionId: btnStream, actionType: BUTTON, behaviorRef: Article_StreamGenerate }
+      - { actionId: btnPolish, actionType: BUTTON, behaviorRef: Article_Polish }
+      - { actionId: btnImages, actionType: BUTTON, behaviorRef: ImageJob_AutoGenerate }
+      - { actionId: btnSave, actionType: DRAFT, behaviorRef: Article_Save }
+      - { actionId: btnPublish, actionType: SUBMIT, behaviorRef: Article_PublishWechatDraft }
+
+  - screenId: SCR-03
+    name: 草稿箱
+    screenType: LIST_MAINTENANCE
+    path: /articles
+    queryRef: Article_QueryList
+    actions:
+      - { actionId: btnSearch, actionType: BUTTON, behaviorRef: Article_Search }
+
+  - screenId: SCR-04
+    name: 设置
+    screenType: SINGLE_FORM
+    path: /settings
+    queryRef: Config_QueryReadiness
+    actions:
+      - { actionId: btnSaveCred, actionType: BUTTON, behaviorRef: Config_SaveCredentials }
+
+  - screenId: SCR-05
+    name: RSS源
+    screenType: LIST_MAINTENANCE
+    path: /settings/rss-sources
+    actions:
+      - { actionId: btnRssSave, actionType: BUTTON, behaviorRef: RssSource_Maintain }
+
+traceability:
+  USER_ACTION_must_have_MU: true
+  notes: FUNC-04 无 MU 服务端操作点（纯前端）

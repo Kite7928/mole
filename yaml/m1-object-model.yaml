@@ -1,0 +1,189 @@
+# M1 对象模型 - 公众号内容工作台
+# 依据《公众号内容工作台-需求规格说明书-V9.md》第二部分 + 附录 C.1
+model_type: OBJECT
+version: "1.0"
+domain: "公众号内容工作台"
+
+aggregates:
+  - id: AGG-HOTSPOT-001
+    name: 热点
+    alias: Hotspot
+    aggregateType: AGGREGATE_ROOT
+    description: 外部热源汇聚后的选题对象；(source,title) 幂等；软下线
+    lifecycle: [有效, 下线]
+    tags: [热点发现域]
+    attributes:
+      - { name: hotspotId, label: 热点编号, type: Integer, required: true, unique: true }
+      - { name: source, label: 来源, type: String, required: true }
+      - { name: title, label: 标题, type: String, required: true }
+      - { name: url, label: 链接, type: String, required: false }
+      - { name: heat, label: 原始热度, type: Integer, required: true }
+      - { name: heatScore, label: 跨源热度分, type: Decimal, required: true }
+      - { name: isActive, label: 是否有效, type: Boolean, required: true }
+      - { name: isUsed, label: 是否已成稿使用, type: Boolean, required: true }
+    invariants:
+      - id: INV-01
+        name: 来源标题联合唯一
+        expression: "unique(source, title)"
+    deletePolicy: SOFT_DEACTIVATE
+
+  - id: AGG-RSS-001
+    name: RSS源
+    alias: RssSource
+    aggregateType: AGGREGATE_ROOT
+    description: 订阅源配置
+    lifecycle: [启用, 停用]
+    tags: [配置域]
+    attributes:
+      - { name: rssSourceId, label: 编号, type: Integer, required: true, unique: true }
+      - { name: name, label: 名称, type: String, required: true }
+      - { name: url, label: URL, type: String, required: true, unique: true }
+      - { name: isActive, label: 启用, type: Boolean, required: true }
+
+  - id: AGG-SOURCE-001
+    name: 可信来源
+    alias: TrustedSource
+    aggregateType: AGGREGATE_ROOT
+    description: 白名单；内容候选须可信或显式人工确认
+    lifecycle: [启用, 停用]
+    tags: [来源治理域]
+    attributes:
+      - { name: sourceId, label: 编号, type: Integer, required: true, unique: true }
+      - { name: url, label: URL, type: String, required: true, unique: true }
+      - { name: isTrusted, label: 可信, type: Boolean, required: true }
+      - { name: isActive, label: 启用, type: Boolean, required: true }
+
+  - id: AGG-CANDIDATE-001
+    name: 内容候选
+    alias: ContentCandidate
+    aggregateType: ENTITY
+    description: 出处材料；过期未采纳可清，已成稿证据保留
+    tags: [来源治理域]
+    attributes:
+      - { name: candidateId, label: 编号, type: Integer, required: true, unique: true }
+      - { name: topic, label: 主题, type: String, required: true }
+      - { name: canonicalUrl, label: 规范 URL, type: String, required: false }
+      - { name: expiresAt, label: 过期时间, type: DateTime, required: true }
+    relations:
+      - { name: 来自, target: AGG-SOURCE-001, cardinality: N:1, optional: true }
+
+  - id: AGG-ARTICLE-001
+    name: 文章
+    alias: Article
+    aggregateType: AGGREGATE_ROOT
+    description: 稿件聚合根；微信草稿 ID 为属性非独立实体
+    lifecycle: [draft, generating, ready, published, failed]
+    tags: [稿件域]
+    attributes:
+      - { name: articleId, label: 文章编号, type: Integer, required: true, unique: true }
+      - { name: title, label: 标题, type: String, required: true }
+      - { name: summary, label: 摘要, type: String, required: false }
+      - { name: content, label: 正文, type: Text, required: true }
+      - { name: status, label: 状态, type: Enum, required: true, enum: [draft, generating, ready, published, failed] }
+      - { name: coverImageUrl, label: 封面, type: String, required: false }
+      - { name: wechatDraftId, label: 微信草稿ID, type: String, required: false }
+      - { name: gzhTheme, label: 主题包ID, type: String, required: false }
+      - { name: qualityCheckStatus, label: 质检状态, type: Enum, required: true, enum: [unchecked, pass, warning, blocked] }
+      - { name: qualityCheckData, label: 质检JSON, type: Text, required: false }
+    children:
+      - id: ENT-ARTICLE-VERSION
+        name: 文章版本
+        alias: ArticleVersion
+        cardinality: 1:N
+        description: 指纹变更才追加
+        attributes:
+          - { name: versionNumber, label: 版本号, type: Integer, required: true }
+          - { name: content, label: 快照正文, type: Text, required: true }
+    deletePolicy: RETAIN_IMAGES
+    notes: |
+      published 后改正文 → draft 并清空 wechatDraftId（R-15）。
+      删除文章不级联删除配图记录。
+
+  - id: AGG-IMAGE-JOB-001
+    name: 配图任务
+    alias: ImageGenerationTask
+    aggregateType: AGGREGATE_ROOT
+    description: 封面+正文图生成；删除文章后记录仍保留
+    lifecycle: [queued, running, success, failed]
+    tags: [稿件域]
+    attributes:
+      - { name: jobId, label: 任务编号, type: Integer, required: true, unique: true }
+      - { name: articleId, label: 文章, type: Integer, required: true }
+      - { name: position, label: 位置, type: String, required: true }
+      - { name: imageUrl, label: 图片URL, type: String, required: false }
+    relations:
+      - { name: 配给, target: AGG-ARTICLE-001, cardinality: N:1, optional: false }
+
+  - id: AGG-THEME-001
+    name: 主题包
+    alias: GzhTheme
+    aggregateType: AGGREGATE_ROOT
+    description: 排版主题；删除不级联文章
+    lifecycle: [在用]
+    tags: [配置域]
+    attributes:
+      - { name: themeId, label: 主题ID, type: String, required: true, unique: true }
+      - { name: name, label: 名称, type: String, required: true }
+
+  - id: AGG-ADMIN-001
+    name: 管理员
+    alias: Admin
+    aggregateType: AGGREGATE_ROOT
+    description: 单管理员账号与会话
+    tags: [配置域]
+    attributes:
+      - { name: username, label: 用户名, type: String, required: true, unique: true }
+
+  - id: AGG-AI-PROVIDER-001
+    name: AI提供商配置
+    alias: AIProviderConfig
+    aggregateType: AGGREGATE_ROOT
+    tags: [配置域]
+    attributes:
+      - { name: provider, label: 提供商, type: String, required: true }
+      - { name: encryptedKey, label: 加密密钥, type: String, required: false }
+
+  - id: AGG-IMG-PROVIDER-001
+    name: 图源配置
+    alias: ImageProviderConfig
+    aggregateType: AGGREGATE_ROOT
+    description: 优先级链 Pollinations → Pexels → 通义万相（DashScope 文生图）
+    tags: [配置域]
+    attributes:
+      - { name: providerType, label: 类型, type: String, required: true }
+      - { name: isEnabled, label: 启用, type: Boolean, required: true }
+      - { name: priority, label: 优先级, type: Integer, required: true }
+
+  - id: AGG-CREDENTIAL-001
+    name: 运行时凭据
+    alias: RuntimeCredential
+    aggregateType: AGGREGATE_ROOT
+    tags: [配置域]
+    attributes:
+      - { name: keyName, label: 键名, type: String, required: true, unique: true }
+      - { name: encryptedValue, label: 密文, type: String, required: true }
+
+  - id: AGG-TREND-001
+    name: 热点趋势
+    alias: HotspotTrend
+    aggregateType: ENTITY
+    description: (source,hour) 唯一聚合
+    tags: [查询报表域]
+    attributes:
+      - { name: source, label: 来源, type: String, required: true }
+      - { name: hour, label: 整点, type: DateTime, required: true }
+      - { name: totalHotspots, label: 条数, type: Integer, required: true }
+
+dictionaries:
+  - dictionaryId: DICT-ARTICLE-STATUS
+    typeCode: ARTICLE_STATUS
+    values: [draft, generating, ready, published, failed]
+  - dictionaryId: DICT-QUALITY-STATUS
+    typeCode: QUALITY_STATUS
+    values: [unchecked, pass, warning, blocked]
+
+outOfModel:
+  - name: 稍后写
+    reason: 客户端 localStorage，不进 M1
+  - name: 微信草稿独立实体
+    reason: 仅为 Article.wechatDraftId 属性（OBJ-11 编号保留）
