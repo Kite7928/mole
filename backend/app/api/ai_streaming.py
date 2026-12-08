@@ -17,8 +17,9 @@ from ..core.logger import logger
 from ..models.config import AppConfig
 from ..models.article import Article
 from ..services.unified_ai_service import unified_ai_service
-from ..services.async_task_queue import task_queue, generate_article_task, TaskStatus
+from ..services.task_queue import task_queue, TaskStatus
 from ..services.providers import AIProvider
+from ..services.topic_article import build_topic_article_messages
 
 router = APIRouter()
 
@@ -33,7 +34,7 @@ class StreamGenerateRequest(BaseModel):
     provider: Optional[str] = Field(None, description="AI提供商")
     model: Optional[str] = Field(None, description="模型名称")
     temperature: float = Field(default=0.7, ge=0.0, le=2.0)
-    max_tokens: int = Field(default=4000, ge=100, le=8000)
+    max_tokens: int = Field(default=3000, ge=100, le=8000)
 
 
 class AsyncGenerateRequest(BaseModel):
@@ -52,7 +53,7 @@ class StreamChatRequest(BaseModel):
     provider: Optional[str] = Field(None, description="AI提供商")
     model: Optional[str] = Field(None, description="模型名称")
     temperature: float = Field(default=0.7, ge=0.0, le=2.0)
-    max_tokens: int = Field(default=4000, ge=100, le=8000)
+    max_tokens: int = Field(default=3000, ge=100, le=8000)
 
 
 # ==================== 辅助函数 ====================
@@ -135,16 +136,13 @@ async def stream_generate(
                 "message": "正在撰写正文..."
             }, event="progress")
             
-            style_desc = {
-                "professional": "专业严谨，深度分析",
-                "casual": "轻松活泼，通俗易懂",
-                "humor": "幽默风趣，生动有趣"
-            }.get(request.style, "专业严谨，深度分析")
-            
-            messages = [
-                {"role": "system", "content": f"你是一个专业的科技内容创作者，写作风格：{style_desc}"},
-                {"role": "user", "content": f"请为标题'{title}'撰写一篇公众号文章。\n\n主题：{request.topic}\n\n要求：\n1. 开头要有吸引人的引言\n2. 正文结构清晰，有小标题\n3. 内容要有深度和见解\n4. 结尾要有总结和展望\n5. 适合手机阅读，段落不宜过长\n6. 字数1500-2000字"}
-            ]
+            # 复用与新闻链路同源的强提示词，消除 topic 路径的质量断层。
+            # 流式路径无法在输出后重写，因此只用强提示词一次成文（不接质量重写循环）。
+            messages = build_topic_article_messages(
+                topic=request.topic,
+                title=title,
+                style=request.style,
+            )
             
             # 使用流式生成
             content_parts = []
@@ -222,13 +220,13 @@ async def async_generate(
     """
     config = await get_config(db)
     
-    # 提交异步任务
-    task_id = await task_queue.submit(
-        name="生成文章",
-        func=generate_article_task,
-        topic=request.topic,
-        title=request.title,
-        style=request.style
+    # 提交异步任务(ARQ 已注册任务名 generate_article)
+    task_id = await task_queue.enqueue(
+        "generate_article",
+        request.topic,
+        request.title,
+        request.style,
+        _display_name="生成文章",
     )
     
     return {

@@ -7,18 +7,39 @@ from fastapi import APIRouter, HTTPException, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from typing import List, Optional, Dict, Any
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from openai import AsyncOpenAI
 import httpx
 import json
+import re
 from ..services.news_fetcher import news_fetcher_service
 from ..services.wechat_service import wechat_service
+from ..services.content_quality_service import content_quality_service
 from ..services.image_generation_service import image_generation_service
+from ..services.topic_article import (
+    ENDING_DIRECTIVE,
+    build_content_refine_messages,
+    should_refine_for_quality,
+)
 from ..models.news import NewsSource
 from ..models.config import AppConfig
 from ..core.database import get_db
-from ..core.config import settings
+from ..core.config import settings, get_ai_provider_api_key
 from ..core.logger import logger
+from ..models.ai_provider_config import AIProviderConfig, DEFAULT_AI_PROVIDERS
+from ..services.ai_protocol import (
+    describe_api_key,
+    is_auth_error,
+    is_official_openai_endpoint,
+    is_placeholder_api_key,
+    normalize_openai_compatible_base_url,
+    post_openai_chat_completion,
+    sanitize_api_key,
+    sanitize_model_id,
+    should_use_responses_api,
+    uses_max_completion_tokens,
+)
+from ..services.runtime_credentials import runtime_credential_service
 
 router = APIRouter()
 
@@ -57,11 +78,6 @@ ai_writer_service = _DefaultAIWriterService()
 image_service = image_generation_service
 
 
-def _allow_mock_fallback() -> bool:
-    """是否允许返回模拟数据（默认关闭，避免生产环境误用）"""
-    return bool(settings.ALLOW_MOCK_FALLBACK or settings.DEBUG)
-
-
 async def get_config_from_db(db: AsyncSession) -> Optional[AppConfig]:
     """
     从数据库获取配置，如果数据库配置不完整则自动填充默认值
@@ -88,9 +104,9 @@ async def get_config_from_db(db: AsyncSession) -> Optional[AppConfig]:
             config.model = "deepseek-chat"
     elif provider == "openai":
         if not config.base_url:
-            config.base_url = "https://api.openai.com/v1"
+            config.base_url = settings.OPENAI_BASE_URL
         if not config.model:
-            config.model = "gpt-4-turbo-preview"
+            config.model = settings.OPENAI_MODEL
     elif provider == "gemini":
         if not config.base_url:
             config.base_url = "https://generativelanguage.googleapis.com/v1beta"
@@ -112,11 +128,564 @@ async def get_config_from_db(db: AsyncSession) -> Optional[AppConfig]:
     return config
 
 
+async def resolve_ai_runtime_config(
+    db: AsyncSession,
+    requested_model: Optional[str] = None,
+    requested_base_url: Optional[str] = None,
+    requested_api_key: Optional[str] = None,
+    requested_provider: Optional[str] = None,
+) -> tuple[str, str, str]:
+    custom_base_url = (requested_base_url or "").strip().rstrip("/")
+    custom_api_key = (requested_api_key or "").strip()
+
+    if custom_base_url or custom_api_key:
+        if not custom_base_url or not custom_api_key:
+            raise HTTPException(status_code=422, detail="自定义 AI 服务时请同时填写 Base URL 和 API Key")
+        if not custom_base_url.startswith(("http://", "https://")):
+            raise HTTPException(status_code=422, detail="Base URL 必须以 http:// 或 https:// 开头")
+        return (
+            sanitize_api_key(custom_api_key),
+            normalize_openai_compatible_base_url(custom_base_url),
+            sanitize_model_id(requested_model or "deepseek-chat") or "deepseek-chat",
+        )
+
+    provider_id = (requested_provider or "").strip().lower()
+    if provider_id:
+        api_key, base_url, provider_model = await resolve_provider_runtime_config(db, provider_id)
+        model = sanitize_model_id(requested_model or provider_model or "deepseek-chat") or "deepseek-chat"
+        return sanitize_api_key(api_key), base_url, model
+
+    config = await get_config_from_db(db)
+    if not config:
+        raise HTTPException(status_code=400, detail="请先在系统设置中配置AI参数")
+    provider_id = (config.ai_provider or "").strip().lower()
+    api_key = await runtime_credential_service.resolve_ai_provider_api_key(db, provider_id)
+    if not api_key:
+        api_key = sanitize_api_key(config.api_key)
+    if not api_key:
+        raise HTTPException(status_code=400, detail="请先在系统设置中配置AI API Key")
+
+    base_url = normalize_openai_compatible_base_url(config.base_url or "https://api.deepseek.com/v1")
+    if not base_url.startswith(("http://", "https://")):
+        raise HTTPException(status_code=422, detail="系统配置的 Base URL 无效")
+
+    model = sanitize_model_id(requested_model or config.model or "deepseek-chat") or "deepseek-chat"
+    return api_key, base_url, model
+
+
+async def resolve_provider_runtime_config(
+    db: AsyncSession,
+    provider: str,
+) -> tuple[str, str, str]:
+    """按提供商解析运行配置：base_url/model 取数据库覆盖或默认值，密钥取环境变量。
+
+    用于多提供商横向对比标题生成。密钥缺失时抛 422，由调用方决定跳过该提供商。
+    """
+    provider_id = (provider or "").strip().lower()
+    defaults = DEFAULT_AI_PROVIDERS.get(provider_id)
+    if defaults is None:
+        raise HTTPException(status_code=422, detail=f"不支持的 AI 提供商：{provider}")
+
+    api_key = await runtime_credential_service.resolve_ai_provider_api_key(db, provider_id)
+    if not api_key:
+        raise HTTPException(
+            status_code=422,
+            detail=f"提供商 {provider_id} 没有可用的完整 API Key。请到设置页粘贴密钥并点「测试 AI 连接」加密保存，不要只用环境变量占位值。",
+        )
+
+    result = await db.execute(
+        select(AIProviderConfig).where(AIProviderConfig.provider == provider_id)
+    )
+    db_config = result.scalar_one_or_none()
+    base_url = normalize_openai_compatible_base_url(
+        (db_config.base_url if db_config else None) or defaults["base_url"]
+    )
+    model = sanitize_model_id((db_config.model if db_config else None) or defaults["model"]) or defaults["model"]
+    return api_key, base_url, model
+
+
+def _build_title_prompt(topic: str, count: int) -> str:
+    """构建标题生成提示词（自媒体爆款公式）。"""
+    return f"""你是一位资深的自媒体标题创作专家，擅长创作微信公众号爆款标题。
+
+请为主题「{topic}」生成 {count} 个高点击率的标题。
+
+## 爆款标题创作技巧（请灵活运用）：
+1. **清单法**：仅在正文确实提供对应条目时使用「3个方法」「5个步骤」
+2. **问题法**：指出读者正在面对的具体问题，不制造虚假焦虑
+3. **对比法**：用可在正文中兑现的前后差异表达核心判断
+4. **结果法**：明确读者读完能得到的认知、方法或决策帮助
+5. **反常识法**：只使用正文能够充分论证的反常识观点
+
+## 标题要求：
+- 长度控制在18-28字之间（最适合微信生态）
+- 标题承诺必须能被正文逐项兑现
+- 未提供来源时，禁止使用百分比、具体人群规模、研究结论、媒体或专家背书
+- 禁止「人民日报推荐」「专家揭秘」「90%的人不知道」等无法核验的权威或数字话术
+- 适合手机端展示，前18字说明主题和读者价值
+
+请以JSON格式返回，格式如下：
+[
+  {{"title": "标题1", "click_rate": 85}},
+  {{"title": "标题2", "click_rate": 80}}
+]
+click_rate为预测点击率（0-100），根据标题的吸引力和转化潜力评分"""
+
+
+def _parse_titles_json(content: str) -> list[dict[str, Any]]:
+    """从模型返回文本中提取标题 JSON 数组。"""
+    import re
+
+    text = (content or "").strip()
+    if not text:
+        raise ValueError("模型返回空内容，无法解析标题 JSON")
+
+    json_match = re.search(r'\[.*\]', text, re.DOTALL)
+    if json_match:
+        text = json_match.group(0)
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError as error:
+        raise ValueError(f"模型返回内容不是有效 JSON：{text[:180]}") from error
+    if not isinstance(parsed, list):
+        raise ValueError("模型返回的 JSON 不是标题数组")
+    return parsed
+
+
+def _looks_like_gemini_endpoint(base_url: str, model: str) -> bool:
+    value = f"{base_url} {model}".lower()
+    return (
+        "gemini" in value
+        or "generativelanguage.googleapis.com" in value
+        or model.strip().startswith("models/")
+    )
+
+
+def _gemini_model_path(model: str) -> str:
+    normalized = model.strip().lstrip("/")
+    return normalized if normalized.startswith("models/") else f"models/{normalized}"
+
+
+def _prefers_responses_api(model: str, base_url: str = "", protocol: str = "auto") -> bool:
+    return should_use_responses_api(protocol, base_url, model)
+
+
+def _messages_to_gemini_contents(messages: list[dict[str, str]]) -> list[dict[str, Any]]:
+    contents: list[dict[str, Any]] = []
+    for message in messages:
+        role = (message.get("role") or "user").strip().lower()
+        text = message.get("content") or ""
+        if role == "system":
+            contents.append({"role": "user", "parts": [{"text": f"[系统指令]\n{text}"}]})
+        elif role == "assistant":
+            contents.append({"role": "model", "parts": [{"text": text}]})
+        else:
+            contents.append({"role": "user", "parts": [{"text": text}]})
+    return contents
+
+
+def _is_empty_json_response_error(error: Exception) -> bool:
+    if isinstance(error, json.JSONDecodeError):
+        return True
+    message = str(error or "")
+    return "Expecting value" in message or "JSONDecodeError" in type(error).__name__
+
+
+# 匹配推理模型内联在正文里的思维链块，如 <think>...</think>
+_THINK_BLOCK_PATTERN = re.compile(r"<think\b[^>]*>.*?</think>", re.IGNORECASE | re.DOTALL)
+
+
+def _strip_reasoning_markup(text: str) -> str:
+    """剥离内联在正文中的思维链标记。
+
+    部分兼容网关会把模型的思考过程以 <think>...</think> 内联进 content，
+    这类内容属于推理痕迹而非成品正文，必须移除，避免污染文章。
+    """
+    if not text:
+        return text
+    cleaned = _THINK_BLOCK_PATTERN.sub("", text)
+    # 处理只有起始标签、缺失闭合标签的截断情况：丢弃残留的 <think> 之后内容
+    lower = cleaned.lower()
+    open_idx = lower.rfind("<think")
+    if open_idx != -1 and "</think>" not in lower[open_idx:]:
+        cleaned = cleaned[:open_idx]
+    return cleaned.strip()
+
+
+def _extract_chat_message_text(message: Any) -> str:
+    """从 OpenAI 兼容 message 中提取成品正文文本。
+
+    只从真正的输出字段（content / output_text / text）取值，并剥离内联思维链。
+    绝不回退到 reasoning_content / reasoning：那是推理模型的思考过程，不是成品正文，
+    一旦当作正文返回会污染文章（表现为整篇"审题式"第一人称叙述）。
+    reasoning 字段仅由 _describe_chat_choice 用于诊断日志。
+    """
+    if message is None:
+        return ""
+
+    def _from_value(value: Any) -> str:
+        if value is None:
+            return ""
+        if isinstance(value, str):
+            return value.strip()
+        if isinstance(value, list):
+            parts: list[str] = []
+            for item in value:
+                if isinstance(item, str):
+                    parts.append(item)
+                elif isinstance(item, dict):
+                    text = item.get("text") or item.get("content") or item.get("value")
+                    if text:
+                        parts.append(str(text))
+                else:
+                    text = getattr(item, "text", None) or getattr(item, "content", None)
+                    if text:
+                        parts.append(str(text))
+            return "".join(parts).strip()
+        if isinstance(value, dict):
+            text = value.get("text") or value.get("content") or value.get("value")
+            return str(text).strip() if text is not None else ""
+        return str(value).strip()
+
+    # 仅从真正的正文输出字段取值，reasoning 字段不参与
+    for attr in ("content", "output_text", "text"):
+        text = _strip_reasoning_markup(_from_value(getattr(message, attr, None)))
+        if text:
+            return text
+
+    extra = getattr(message, "model_extra", None)
+    if isinstance(extra, dict):
+        for key in ("output_text", "text", "content"):
+            text = _strip_reasoning_markup(_from_value(extra.get(key)))
+            if text:
+                return text
+
+    try:
+        if hasattr(message, "model_dump"):
+            payload = message.model_dump()
+        elif hasattr(message, "dict"):
+            payload = message.dict()
+        elif isinstance(message, dict):
+            payload = message
+        else:
+            payload = {}
+        if isinstance(payload, dict):
+            for key in ("content", "output_text", "text"):
+                text = _strip_reasoning_markup(_from_value(payload.get(key)))
+                if text:
+                    return text
+    except Exception:
+        pass
+
+    refusal = _from_value(getattr(message, "refusal", None))
+    if refusal:
+        return refusal
+    return ""
+
+
+def _describe_chat_choice(choice: Any) -> str:
+    finish_reason = getattr(choice, "finish_reason", None) or "unknown"
+    message = getattr(choice, "message", None)
+    keys: list[str] = []
+    if message is not None:
+        for attr in ("content", "reasoning_content", "reasoning", "refusal", "tool_calls"):
+            value = getattr(message, attr, None)
+            if value not in (None, "", [], {}):
+                keys.append(attr)
+        extra = getattr(message, "model_extra", None)
+        if isinstance(extra, dict) and extra:
+            keys.extend(sorted(str(key) for key in extra.keys()))
+    key_text = ",".join(dict.fromkeys(keys)) if keys else "none"
+    return f"finish_reason={finish_reason}, message_fields={key_text}"
+
+
+async def _gemini_generate_text(
+    *,
+    api_key: str,
+    base_url: str,
+    model: str,
+    messages: list[dict[str, str]],
+    temperature: float,
+    max_tokens: int,
+    timeout: float,
+) -> str:
+    async with httpx.AsyncClient(
+        verify=True,
+        timeout=httpx.Timeout(timeout, connect=10.0, read=timeout, write=60.0),
+        follow_redirects=True,
+        trust_env=False,
+    ) as http_client:
+        response = await http_client.post(
+            f"{base_url.rstrip('/')}/{_gemini_model_path(model)}:generateContent",
+            headers={
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {api_key}",
+                "x-goog-api-key": api_key,
+            },
+            json={
+                "contents": _messages_to_gemini_contents(messages),
+                "generationConfig": {
+                    "temperature": temperature,
+                    "maxOutputTokens": max_tokens,
+                },
+            },
+        )
+        raw = (response.text or "").strip()
+        if not raw:
+            raise RuntimeError(
+                f"Gemini 返回空响应（HTTP {response.status_code}）。请检查 Base URL、模型 ID 与 API Key。"
+            )
+        if response.status_code >= 400:
+            raise RuntimeError(
+                f"Gemini 调用失败（HTTP {response.status_code}）：{raw[:240]}"
+            )
+        try:
+            data = response.json()
+        except json.JSONDecodeError as error:
+            raise RuntimeError(
+                f"Gemini 返回非 JSON（HTTP {response.status_code}）：{raw[:240]}"
+            ) from error
+
+    candidates = data.get("candidates") if isinstance(data, dict) else None
+    if not candidates:
+        raise RuntimeError("Gemini 未返回 candidates，请检查模型权限与内容安全策略")
+    parts = (((candidates[0] or {}).get("content") or {}).get("parts") or [])
+    texts = [str(part.get("text") or "") for part in parts if isinstance(part, dict)]
+    content = "".join(texts).strip()
+    if not content:
+        raise RuntimeError("Gemini 返回空文本")
+    return content
+
+
+async def _chat_completion_text(
+    *,
+    api_key: str,
+    base_url: str,
+    model: str,
+    messages: list[dict[str, str]],
+    temperature: float = 0.7,
+    max_tokens: int = 1000,
+    timeout: float = 120.0,
+    api_protocol: str = "auto",
+) -> str:
+    """统一文本补全：支持 chat.completions / responses / gemini 原生，避免空响应 JSONDecodeError。"""
+    protocol = api_protocol if api_protocol in {"auto", "chat_completions", "responses", "gemini"} else "auto"
+    api_key = sanitize_api_key(api_key)
+    model = sanitize_model_id(model) or model
+    looks_gemini = _looks_like_gemini_endpoint(base_url, model)
+    prefers_responses = _prefers_responses_api(model, base_url, protocol)
+    use_completion_tokens = uses_max_completion_tokens(base_url, model) or "step-3" in (model or "").lower()
+
+    if protocol == "gemini" or (protocol == "auto" and looks_gemini):
+        try:
+            return await _gemini_generate_text(
+                api_key=api_key,
+                base_url=base_url,
+                model=model,
+                messages=messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                timeout=timeout,
+            )
+        except Exception as gemini_error:
+            if protocol == "gemini":
+                raise
+            logger.info(
+                "Gemini 原生调用失败，回退 OpenAI 兼容协议: %s",
+                type(gemini_error).__name__,
+            )
+
+    base_url = normalize_openai_compatible_base_url(base_url) or base_url
+    async with httpx.AsyncClient(
+        verify=True,
+        timeout=httpx.Timeout(timeout, connect=10.0, read=timeout, write=60.0),
+        follow_redirects=False,
+        limits=httpx.Limits(max_keepalive_connections=5, max_connections=10),
+        trust_env=False,
+    ) as http_client:
+        if (
+            protocol != "responses"
+            and not is_official_openai_endpoint(base_url)
+            and not looks_gemini
+        ):
+            token_budget = max(int(max_tokens or 0), 256)
+            return await post_openai_chat_completion(
+                http_client,
+                api_key=api_key,
+                base_url=base_url,
+                model=model,
+                messages=messages,
+                temperature=temperature,
+                max_tokens=token_budget,
+            )
+
+        async with AsyncOpenAI(
+            api_key=api_key,
+            base_url=base_url,
+            organization=None,
+            project=None,
+            http_client=http_client,
+        ) as client:
+            if protocol == "responses":
+                response = await client.responses.create(
+                    model=model,
+                    input=messages,
+                    max_output_tokens=max_tokens,
+                )
+                content = (getattr(response, "output_text", None) or "").strip()
+                if not content:
+                    raise RuntimeError("Responses API 返回空文本")
+                return content
+
+            token_budget = max(int(max_tokens or 0), 256)
+            # 推理型模型（如 step-3.x / o 系列）会先吃思考 token，正文预算要留足
+            if use_completion_tokens:
+                token_budget = max(token_budget, 2500)
+
+            last_chat_error: Exception | None = None
+            for attempt in range(2):
+                attempt_budget = token_budget if attempt == 0 else min(token_budget * 2, 8000)
+                completion_options = (
+                    {"max_completion_tokens": attempt_budget}
+                    if use_completion_tokens
+                    else {"max_tokens": attempt_budget}
+                )
+                try:
+                    response = await client.chat.completions.create(
+                        model=model,
+                        messages=messages,
+                        temperature=temperature,
+                        **completion_options,
+                    )
+                except Exception as chat_error:
+                    last_chat_error = chat_error
+                    # 部分兼容网关不认 max_completion_tokens，降级 max_tokens 再试一次
+                    if "max_completion_tokens" in completion_options and attempt == 0:
+                        try:
+                            response = await client.chat.completions.create(
+                                model=model,
+                                messages=messages,
+                                temperature=temperature,
+                                max_tokens=attempt_budget,
+                            )
+                        except Exception as fallback_error:
+                            last_chat_error = fallback_error
+                            break
+                    else:
+                        break
+
+                if not getattr(response, "choices", None):
+                    last_chat_error = RuntimeError("Chat Completions 未返回 choices")
+                    continue
+
+                choice = response.choices[0]
+                content = _extract_chat_message_text(getattr(choice, "message", None))
+                if content:
+                    return content
+
+                detail = _describe_chat_choice(choice)
+                logger.warning(
+                    "Chat Completions 空文本 attempt=%s model=%s budget=%s %s",
+                    attempt + 1,
+                    model,
+                    attempt_budget,
+                    detail,
+                )
+                finish_reason = (getattr(choice, "finish_reason", None) or "").lower()
+                # 预算耗尽时放大 token 再试；其它情况不再盲重试
+                if finish_reason in {"length", "max_tokens", "max_completion_tokens"} and attempt == 0:
+                    continue
+                last_chat_error = RuntimeError(
+                    f"Chat Completions 返回空文本（{detail}）。"
+                    f"模型={model}，base_url={base_url}。"
+                    "若为 step-3 / 推理模型，请增大输出额度或换 step-2-mini 等非推理模型。"
+                )
+                break
+            else:
+                last_chat_error = RuntimeError("Chat Completions 返回空文本")
+
+            chat_error = last_chat_error or RuntimeError("Chat Completions 调用失败")
+            if protocol == "auto" and prefers_responses and not is_auth_error(chat_error):
+                logger.info(
+                    "Chat Completions 失败，尝试 Responses API: %s",
+                    type(chat_error).__name__,
+                )
+                try:
+                    response = await client.responses.create(
+                        model=model,
+                        input=messages,
+                        max_output_tokens=max(token_budget, 2500),
+                    )
+                    content = (getattr(response, "output_text", None) or "").strip()
+                    if content:
+                        return content
+                except Exception as responses_error:
+                    logger.info("Responses API 回退失败: %s", type(responses_error).__name__)
+                raise RuntimeError("Responses API 返回空文本") from chat_error
+
+            if protocol == "auto" and looks_gemini:
+                logger.info(
+                    "OpenAI 兼容调用失败，回退 Gemini 原生: %s",
+                    type(chat_error).__name__,
+                )
+                return await _gemini_generate_text(
+                    api_key=api_key,
+                    base_url=base_url,
+                    model=model,
+                    messages=messages,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    timeout=timeout,
+                )
+
+            if _is_empty_json_response_error(chat_error):
+                raise RuntimeError(
+                    "上游 AI 返回空响应或非 JSON。"
+                    "常见原因：1) 选用了 Gemini 却走了 OpenAI 协议；"
+                    "2) Base URL/模型不匹配；3) 代理/网关返回空 body。"
+                    f"当前 base_url={base_url}, model={model}"
+                ) from chat_error
+            raise chat_error
+
+
+async def _generate_titles_once(
+    topic: str,
+    count: int,
+    api_key: str,
+    base_url: str,
+    model: str,
+) -> list[dict[str, Any]]:
+    """向单个模型请求一批标题，返回解析后的原始字典列表。"""
+    content = await _chat_completion_text(
+        api_key=api_key,
+        base_url=base_url,
+        model=model,
+        messages=[
+            {"role": "system", "content": "你是一个专业的公众号标题创作专家。只返回 JSON 数组，不要附加说明。"},
+            {"role": "user", "content": _build_title_prompt(topic, count)},
+        ],
+        temperature=0.7,
+        # step-3 等推理模型需要更大输出预算，避免思考占满后 content 为空
+        max_tokens=2500,
+        timeout=120.0,
+    )
+    return _parse_titles_json(content)
+
+
 class GenerateTitlesRequest(BaseModel):
     """生成标题请求"""
     topic: str = Field(..., description="文章主题")
-    count: int = Field(default=5, ge=1, le=10, description="生成数量")
+    count: int = Field(default=5, ge=1, le=10, description="每个模型生成的标题数量")
     model: Optional[str] = Field(None, description="使用的模型（openai/deepseek）")
+    ai_provider: Optional[str] = Field(None, description="使用设置页已配置的 AI 提供商")
+    providers: Optional[List[str]] = Field(
+        None,
+        description="多提供商横向对比：为列表中每个提供商各生成 count 个标题，"
+        "分别使用各自配置的 base_url/api_key/model。留空则沿用单模型行为。",
+    )
+    base_url: Optional[str] = Field(None, description="自定义 AI 服务 Base URL")
+    api_key: Optional[str] = Field(None, description="自定义 AI 服务 API Key")
 
 
 class GenerateContentRequest(BaseModel):
@@ -127,22 +696,42 @@ class GenerateContentRequest(BaseModel):
         default="professional",
         description="写作风格：professional(专业)/casual(轻松)/humor(幽默)/story(故事)/emotion(情感)/dry_goods(干货)/opinion(观点)/trend(热点)"
     )
-    length: str = Field(default="medium", description="长度：short(800-1000字)/medium(1500-2000字)/long(2500-3000字)")
+    length: str = Field(default="medium", description="长度：short(800-1000字)/medium(1200-1800字)/long(2500-3000字)")
+    audience: Optional[str] = Field(None, description="目标读者及其具体问题")
+    goal: Optional[str] = Field(None, description="文章希望读者获得的结果")
+    source_material: Optional[str] = Field(None, max_length=12000, description="人工确认的事实材料或证据摘录")
+    source_url: Optional[str] = Field(None, max_length=1000, description="可追溯来源链接")
     model: Optional[str] = Field(None, description="使用的模型")
+    ai_provider: Optional[str] = Field(None, description="使用设置页已配置的 AI 提供商")
+    base_url: Optional[str] = Field(None, description="自定义 AI 服务 Base URL")
+    api_key: Optional[str] = Field(None, description="自定义 AI 服务 API Key")
 
 
 class AutoGenerateRequest(BaseModel):
-    """一键全自动生成请求"""
+    """一键生成只产生本地内容，不得触发外部写入。"""
+
+    model_config = ConfigDict(extra="forbid")
     topic: str = Field(..., description="文章主题")
     source_url: Optional[str] = Field(None, description="来源链接")
-    enable_wechat_publish: bool = Field(default=False, description="是否发布到微信")
+    enable_wechat_publish: bool = Field(default=False, description="兼容字段；必须为 false")
     model: Optional[str] = Field(None, description="使用的模型")
+    base_url: Optional[str] = Field(None, description="自定义 AI 服务 Base URL")
+    api_key: Optional[str] = Field(None, description="自定义 AI 服务 API Key")
+
+    @field_validator("enable_wechat_publish")
+    @classmethod
+    def reject_external_write(cls, value: bool) -> bool:
+        if value:
+            raise ValueError("一键生成不得自动创建微信草稿")
+        return False
 
 
 class TitleResponse(BaseModel):
     """标题响应"""
     title: str
     click_rate: float
+    provider: Optional[str] = Field(None, description="生成该标题的提供商（多提供商模式下标注来源）")
+    model: Optional[str] = Field(None, description="生成该标题的模型")
 
 
 class TitleScoreRequest(BaseModel):
@@ -150,6 +739,9 @@ class TitleScoreRequest(BaseModel):
     title: str = Field(..., description="待评分的标题")
     topic: Optional[str] = Field(None, description="文章主题（可选，用于更准确评分）")
     model: Optional[str] = Field(None, description="使用的模型")
+    ai_provider: Optional[str] = Field(None, description="使用设置页已配置的 AI 提供商")
+    base_url: Optional[str] = Field(None, description="自定义 AI 服务 Base URL")
+    api_key: Optional[str] = Field(None, description="自定义 AI 服务 API Key")
 
 
 class TitleScoreResponse(BaseModel):
@@ -159,6 +751,10 @@ class TitleScoreResponse(BaseModel):
     analysis: str = Field(..., description="综合评价")
     dimensions: Dict[str, Any] = Field(..., description="各维度评分")
     suggestions: List[str] = Field(..., description="优化建议")
+    demand_signal: Optional[Dict[str, Any]] = Field(
+        None,
+        description="搜索需求命中信号（透明权重）：命中词、加分数、数据来源与信任等级",
+    )
 
 
 class ContentResponse(BaseModel):
@@ -166,6 +762,7 @@ class ContentResponse(BaseModel):
     content: str
     summary: str
     quality_score: float
+    quality_report: Optional[Dict[str, Any]] = None
     seo_data: Optional[Dict[str, Any]] = None
 
 
@@ -189,97 +786,80 @@ async def generate_titles(request: GenerateTitlesRequest, db: AsyncSession = Dep
                     count=request.count,
                     model=request.model,
                 )
-            except Exception:
-                pass
+            except Exception as service_error:
+                raise RuntimeError("AI writer service failed") from service_error
 
-        # 从数据库获取配置
-        config = await get_config_from_db(db)
-        if not config:
-            raise HTTPException(status_code=400, detail="请先在系统设置中配置AI参数")
-        if not config.api_key:
-            raise HTTPException(status_code=400, detail="请先在系统设置中配置AI API Key")
+        # 多提供商横向对比：为每个提供商各生成 count 个标题，标注来源，供人工挑选
+        providers = [p.strip().lower() for p in (request.providers or []) if p and p.strip()]
+        if providers:
+            results: list[TitleResponse] = []
+            errors: list[str] = []
+            for provider_id in dict.fromkeys(providers):  # 去重且保序
+                try:
+                    api_key, base_url, model = await resolve_provider_runtime_config(db, provider_id)
+                    logger.info(f"生成标题[{provider_id}]，主题: {request.topic}, 模型: {model}")
+                    titles = await _generate_titles_once(
+                        request.topic, request.count, api_key, base_url, model
+                    )
+                    for item in titles:
+                        results.append(TitleResponse(
+                            title=item.get("title", ""),
+                            click_rate=float(item.get("click_rate", 80)),
+                            provider=provider_id,
+                            model=model,
+                        ))
+                except HTTPException as provider_error:
+                    # 单个提供商未配置或调用失败时跳过，不影响其他提供商
+                    errors.append(f"{provider_id}: {provider_error.detail}")
+                    logger.warning(f"提供商 {provider_id} 标题生成跳过: {provider_error.detail}")
+                except Exception as provider_error:
+                    errors.append(f"{provider_id}: {type(provider_error).__name__}")
+                    logger.warning(f"提供商 {provider_id} 标题生成失败: {type(provider_error).__name__}")
+
+            if not results:
+                raise HTTPException(
+                    status_code=502,
+                    detail={
+                        "message": "所有指定提供商均未能生成标题，请检查密钥与模型配置",
+                        "error_type": "ai_generate_titles_all_failed",
+                        "provider_errors": errors,
+                    },
+                )
+            # 按预估点击率降序，方便人工快速对比各模型网感
+            results.sort(key=lambda r: r.click_rate, reverse=True)
+            return results
+
+        # 单模型路径（向后兼容原行为）
+        api_key, base_url, model = await resolve_ai_runtime_config(
+            db,
+            request.model,
+            request.base_url,
+            request.api_key,
+            request.ai_provider,
+        )
 
         logger.info(f"生成标题，主题: {request.topic}, 数量: {request.count}")
-
-        # 选择模型和基础URL，使用默认值确保配置完整
-        model = request.model or config.model or "deepseek-chat"
-        base_url = config.base_url or "https://api.deepseek.com/v1"
-
-        if not config.api_key:
-            raise HTTPException(status_code=400, detail="未配置AI API Key，请在系统设置中配置")
-
-        logger.info(f"使用AI模型: {model}, API地址: {base_url}")
-
-        # 创建自定义 httpx 客户端（修复 Windows SSL 问题）
-        http_client = httpx.AsyncClient(
-            verify=False,  # 禁用 SSL 验证（开发环境）
-            timeout=httpx.Timeout(120.0, connect=10.0, read=60.0, write=60.0),
-            follow_redirects=True,
-            limits=httpx.Limits(max_keepalive_connections=5, max_connections=10),
-            trust_env=False,
+        logger.info(
+            "使用AI模型: %s, API地址: %s, key=%s, provider=%s",
+            model,
+            base_url,
+            describe_api_key(api_key),
+            (request.ai_provider or "").strip() or "default",
         )
-        
-        # 创建OpenAI客户端（使用async with自动管理连接）
-        async with AsyncOpenAI(
-            api_key=config.api_key,
-            base_url=base_url,
-            http_client=http_client
-        ) as client:
-            # 构建提示词 - 自媒体爆款标题公式
-            prompt = f"""你是一位资深的自媒体标题创作专家，擅长创作微信公众号爆款标题。
 
-请为主题「{request.topic}」生成 {request.count} 个高点击率的标题。
-
-## 爆款标题创作技巧（请灵活运用）：
-1. **数字法**：用具体数字增强可信度，如「3个方法」「5个技巧」「90%的人不知道」
-2. **悬念法**：制造好奇心，如「原来...」「竟然...」「万万没想到...」
-3. **痛点法**：直击读者痛点，如「你还在...？」「为什么你总是...」
-4. **对比法**：强烈反差吸引眼球，如「从...到...」「不要...而要...」
-5. **权威法**：借助权威背书，如「人民日报推荐」「专家揭秘」
-6. **情绪共鸣**：触发情感共鸣，如「看完沉默了...」「太扎心了」
-7. **实用价值**：强调干货和实用性，如「收藏」「必看」「保姆级教程」
-
-## 标题要求：
-- 长度控制在18-28字之间（最适合微信生态）
-- 避免标题党，内容与标题要相符
-- 突出科技感和实用性
-- 适合手机端展示，前18字要有吸引力
-
-请以JSON格式返回，格式如下：
-[
-  {{"title": "标题1", "click_rate": 85}},
-  {{"title": "标题2", "click_rate": 80}}
-]
-click_rate为预测点击率（0-100），根据标题的吸引力和转化潜力评分"""
-
-            # 调用AI
-            response = await client.chat.completions.create(
-                model=model,
-                messages=[
-                    {"role": "system", "content": "你是一个专业的公众号标题创作专家。"},
-                    {"role": "user", "content": prompt}
-                ],
-                temperature=0.7,
-                max_tokens=1000
-            )
-
-            content = response.choices[0].message.content
-
-            # 解析JSON响应
-            import json
-            import re
-
-            # 提取JSON部分
-            json_match = re.search(r'\[.*\]', content, re.DOTALL)
-            if json_match:
-                content = json_match.group(0)
-
-            titles = json.loads(content)
-
-            return [
-                TitleResponse(title=t["title"], click_rate=t.get("click_rate", 80))
-                for t in titles
-            ]
+        titles = await _generate_titles_once(
+            request.topic, request.count, api_key, base_url, model
+        )
+        logger.info(
+            "标题生成成功 model=%s count=%s topic=%s",
+            model,
+            len(titles),
+            (request.topic or "")[:40],
+        )
+        return [
+            TitleResponse(title=t["title"], click_rate=t.get("click_rate", 80))
+            for t in titles
+        ]
 
     except HTTPException:
         raise
@@ -288,27 +868,17 @@ click_rate为预测点击率（0-100），根据标题的吸引力和转化潜�
         logger.error(f"生成标题失败: {type(e).__name__}: {str(e)}")
         logger.error(f"错误详情: {traceback.format_exc()}")
 
-        if _allow_mock_fallback():
-            logger.warning("AI 标题生成失败，已启用模拟标题降级")
-            fallback_titles = [
-                {"title": f"深度解析：{request.topic}背后的真相", "click_rate": 85},
-                {"title": f"90%的人都不知道的{request.topic}秘诀", "click_rate": 88},
-                {"title": f"从入门到精通：{request.topic}完整指南", "click_rate": 82},
-                {"title": f"揭秘{request.topic}：行业专家都在用的方法", "click_rate": 80},
-                {"title": f"为什么你应该关注{request.topic}？看完就懂了", "click_rate": 78},
-            ]
-
-            return [
-                TitleResponse(title=t["title"], click_rate=t["click_rate"])
-                for t in fallback_titles[:request.count]
-            ]
-
+        friendly = str(e) if str(e) else "AI 标题生成失败，请检查模型配置或稍后重试"
+        if _is_empty_json_response_error(e):
+            friendly = (
+                "上游 AI 返回空响应或非 JSON，常见于 Gemini 误走 OpenAI 协议、"
+                "Base URL/模型不匹配或网关空 body。请到设置页核对提供商与模型后重试。"
+            )
         raise HTTPException(
             status_code=502,
             detail={
-                "message": "AI 标题生成失败，请检查模型配置或稍后重试",
+                "message": friendly,
                 "error_type": "ai_generate_titles_failed",
-                "allow_mock_fallback": False,
                 "debug_error": str(e) if settings.DEBUG else None,
             }
         )
@@ -338,26 +908,31 @@ async def generate_content(request: GenerateContentRequest, db: AsyncSession = D
                 )
                 if generated:
                     return generated
-            except Exception:
-                pass
+            except Exception as service_error:
+                raise RuntimeError("AI writer service failed") from service_error
 
-        # 从数据库获取配置
-        config = await get_config_from_db(db)
-        if not config or not config.api_key:
-            raise HTTPException(status_code=400, detail="请先在设置中配置AI API Key")
-        
+        api_key, base_url, model = await resolve_ai_runtime_config(
+            db,
+            request.model,
+            request.base_url,
+            request.api_key,
+            request.ai_provider,
+        )
+
         logger.info(f"生成正文，标题: {request.title}")
-
-        # 选择模型和基础URL，使用默认值确保配置完整
-        model = request.model or config.model or "deepseek-chat"
-        base_url = config.base_url or "https://api.deepseek.com/v1"
-
-        logger.info(f"使用AI模型: {model}, API地址: {base_url}")
+        logger.info(
+            "使用AI模型: %s, API地址: %s, key=%s, provider=%s",
+            model,
+            base_url,
+            describe_api_key(api_key),
+            (request.ai_provider or "").strip() or "default",
+        )
+        content_timeout = 90.0 if not is_official_openai_endpoint(base_url) else 180.0
 
         # 长度映射
         length_map = {
             "short": "800-1000字",
-            "medium": "1500-2000字",
+            "medium": "1200-1800字",
             "long": "2500-3000字"
         }
         
@@ -373,95 +948,141 @@ async def generate_content(request: GenerateContentRequest, db: AsyncSession = D
             "trend": "热点解读型，紧跟时事，快速分析热点事件"
         }
         
-        # 构建提示词 - 自媒体爆款文章结构
-        prompt = f"""你是一位资深的自媒体内容创作者，擅长撰写微信公众号爆款文章。
+        source_material = (request.source_material or "").strip()
+        evidence_context = source_material if source_material else "未提供外部核验材料，本稿只能写分析、经验与方法，不能补造事实。"
+
+        prompt = f"""你是一位资深的公众号编辑，任务是写出可信、具体、对读者有信息增量的文章，而不是套用爆款模板。
 
 ## 文章任务
-- **标题**：{request.title}
-- **主题**：{request.topic}
-- **字数要求**：{length_map.get(request.length, '1500-2000字')}
-- **风格要求**：{style_map.get(request.style, '专业严谨，深度分析')}
+- 标题：{request.title}
+- 主题：{request.topic}
+- 目标读者：{request.audience or '根据主题识别最需要解决该问题的成年人'}
+- 读者收获：{request.goal or '获得一个清晰判断和可执行的方法'}
+- 字数：{length_map.get(request.length, '1200-1800字')}
+- 表达风格：{style_map.get(request.style, '专业严谨，深度分析')}
+- 来源链接：{request.source_url or '无'}
 
-## 爆款文章结构要求（请严格遵循）：
+## 已确认材料
+{evidence_context}
 
-### 1. 开头钩子（100-200字）
-- 用悬念、痛点、惊人数据或故事开场
-- 第一句话就要抓住读者注意力
-- 让读者产生「这说的就是我」或「我想知道答案」的感觉
+## 事实边界（硬约束）
+1. 只能把“已确认材料”中的信息写成外部事实；材料未提供时，明确以作者分析、经验或假设来表达。
+2. 禁止编造具体数字、年份、引语、研究结论、人物经历、媒体报道和专家背书。
+3. 不得使用“人民日报推荐”“专家指出”“数据显示”“90%的人”等无法由材料核验的表述。
+4. 标题中的每个承诺都必须在正文中找到对应解释、步骤或证据。
 
-### 2. 痛点共鸣（200-300字）
-- 描述目标读者面临的困境或烦恼
-- 用具体场景让读者产生代入感
-- 引发情绪共鸣，让读者觉得「太懂我了」
+## 真人感硬约束
+1. 至少两处第一人称经历（我之前/我后来/我自己/我合作时…）。
+2. 至少一个具体场景（人物+动作+结果），不要只有抽象道理。
+3. 禁止模板标签：可截图金句、读者可执行步骤、第一要点、结论先行、核心看点、深度解读。
+4. 小标题用人话；结尾像聊天收束，不要口号升华。
 
-### 3. 核心内容（主体部分）
-- 用3-5个小标题组织内容
-- 每个部分都要有实用价值
-- 结合案例、数据、故事增加可信度
-- 适当使用**加粗**突出重点
-- 段落控制在3-4行，适合手机阅读
+## 内容结构
+1. 开头在120字内说明读者的具体问题和本文结论，禁止万能时代背景。
+2. 用3-5个有信息含量的小标题展开，每节包含“判断 + 具体场景/例子 + 为什么 + 读者怎么做”。
+3. 对方法类内容给出可执行步骤、适用场景和失败条件；对观点类内容给出反例或边界。
+4. 删除“值得关注、未来可期、抓住机遇、让我们一起努力”等不提供信息的句子。
+5. {ENDING_DIRECTIVE}
 
-### 4. 金句点缀
-- 在文中穿插2-3个金句（用引用格式）
-- 金句要简洁有力，容易传播
+## 排版
+- 使用 Markdown 二级标题、短段落和必要列表。
+- 重点句可以加粗，但不要堆金句、Emoji 和营销口号。
+- 直接输出正文，不解释创作过程。
+"""
 
-### 5. 结尾升华（150-200字）
-- 总结核心观点
-- 给出行动建议或思考方向
-- 用金句或展望收尾
-
-### 6. 互动引导（最后）
-- 引导读者点赞、在看、转发
-- 可以用问句引发评论区互动
-
-## 排版要求：
-- 使用Markdown格式（# ## ### 等标题层级）
-- 适当使用列表、引用等格式
-- 关键信息用**加粗**突出
-- 段落之间空一行
-
-请直接输出文章内容，不要包含「以下是文章」等说明文字。"""
-
-        # 创建自定义 httpx 客户端（修复 Windows SSL 问题）
-        http_client = httpx.AsyncClient(
-            verify=False,  # 禁用 SSL 验证（开发环境）
-            timeout=httpx.Timeout(300.0, connect=10.0),
-            follow_redirects=True,
-            trust_env=False,
-        )
-        
-        # 创建OpenAI客户端（使用async with自动管理连接）
-        async with AsyncOpenAI(
-            api_key=config.api_key,
+        content = await _chat_completion_text(
+            api_key=api_key,
             base_url=base_url,
-            http_client=http_client
-        ) as client:
-            # 调用AI
-            response = await client.chat.completions.create(
-                model=model,
-                messages=[
-                    {"role": "system", "content": "你是一个专业的科技内容创作者，擅长撰写深度科技文章。"},
-                    {"role": "user", "content": prompt}
-                ],
-                temperature=0.7,
-                max_tokens=4000
+            model=model,
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "你是严谨且有个人声线的中文公众号编辑。"
+                        "优先保证事实边界、信息增量、标题兑现、可执行性和真人讲述感。"
+                    ),
+                },
+                {"role": "user", "content": prompt},
+            ],
+            temperature=0.7,
+            max_tokens=4000,
+            timeout=content_timeout,
+        )
+
+        summary = content_quality_service.build_summary(content)
+        quality_report = content_quality_service.evaluate(
+            title=request.title,
+            summary=summary,
+            content=content,
+            source_url=request.source_url,
+        )
+
+        refined_once = False
+        if should_refine_for_quality(quality_report):
+            logger.info(
+                "正文真人感/质量不足，触发自动重写一次: status=%s human_voice=%s",
+                quality_report.get("status"),
+                (quality_report.get("dimensions") or {}).get("human_voice"),
             )
-
-            content = response.choices[0].message.content
-
-            # 生成摘要
-            summary = content[:150] + "..." if len(content) > 150 else content
-
-            # 评估质量
-            quality_score = _assess_quality(content)
-
-            logger.info(f"内容生成完成，质量评分: {quality_score}")
-
-            return ContentResponse(
-                content=content,
-                summary=summary,
-                quality_score=quality_score
+            refine_messages = build_content_refine_messages(
+                title=request.title,
+                topic=request.topic,
+                draft=content,
+                style=style_map.get(request.style, request.style),
+                length_hint=length_map.get(request.length, request.length),
+                audience=request.audience or "根据主题识别最需要解决该问题的成年人",
+                goal=request.goal or "获得一个清晰判断和可执行的方法",
+                evidence_context=evidence_context,
+                quality=quality_report,
             )
+            try:
+                refined_content = await _chat_completion_text(
+                    api_key=api_key,
+                    base_url=base_url,
+                    model=model,
+                    messages=refine_messages,
+                    temperature=0.55,
+                    max_tokens=4000,
+                    timeout=content_timeout,
+                )
+                refined_summary = content_quality_service.build_summary(refined_content)
+                refined_report = content_quality_service.evaluate(
+                    title=request.title,
+                    summary=refined_summary,
+                    content=refined_content,
+                    source_url=request.source_url,
+                )
+                # 仅当重写后不更差时采用（优先更高分；同分则接受以纳入 refined 标记）
+                if refined_report.get("score", 0) >= quality_report.get("score", 0):
+                    content = refined_content
+                    summary = refined_summary
+                    quality_report = refined_report
+                    refined_once = True
+                else:
+                    logger.info(
+                        "自动重写未提升分数（%s -> %s），保留原文",
+                        quality_report.get("score"),
+                        refined_report.get("score"),
+                    )
+            except Exception as refine_error:  # noqa: BLE001
+                logger.warning("正文自动重写失败，保留首稿: %s", type(refine_error).__name__)
+
+        quality_report["refined_once"] = refined_once
+        quality_score = quality_report["score"]
+
+        logger.info(
+            "内容生成完成，质量评分: %s，状态: %s，refined_once=%s",
+            quality_score,
+            quality_report["status"],
+            refined_once,
+        )
+
+        return ContentResponse(
+            content=content,
+            summary=summary,
+            quality_score=quality_score,
+            quality_report=quality_report,
+        )
         
     except HTTPException:
         raise
@@ -470,174 +1091,21 @@ async def generate_content(request: GenerateContentRequest, db: AsyncSession = D
         logger.error(f"生成正文失败: {type(e).__name__}: {str(e)}")
         logger.error(f"错误详情: {traceback.format_exc()}")
 
-        if _allow_mock_fallback():
-            logger.warning("AI 正文生成失败，已启用模拟正文降级")
-            style_templates = {
-                "professional": f"""# {request.title}
-
-在当今快速发展的时代，{request.topic}已经成为不可忽视的重要话题。本文将深入分析其背后的技术原理和应用场景。
-
-## 核心概念解析
-
-{request.topic}作为一项前沿技术，具有以下几个关键特征：
-
-- **创新性**：采用先进的技术架构，突破了传统限制
-- **实用性**：解决实际业务痛点，提升工作效率
-- **可扩展性**：支持灵活的配置和扩展需求
-
-## 实际应用案例
-
-以某知名企业为例，通过引入{request.topic}，实现了：
-
-1. 业务流程自动化，效率提升50%
-2. 成本降低30%，资源利用率大幅提高
-3. 用户体验显著改善，客户满意度提升
-
-## 实施建议
-
-对于想要应用{request.topic}的企业，建议：
-
-- 从小规模试点开始，逐步扩展
-- 重视团队培训和知识积累
-- 建立完善的监控和评估机制
-
-## 总结
-
-{request.topic}正在改变我们的工作和生活方式。拥抱变化，才能在未来竞争中立于不败之地。
-
-> **核心观点**：技术创新不是目的，解决实际问题才是关键。
-
----
-
-*本文为技术分析文章，旨在帮助读者了解{request.topic}的核心价值和应用方法。*
-""",
-                "casual": f"""# {request.title}
-
-嘿，最近在研究{request.topic}，发现了一些很有意思的事情，想和大家聊聊。
-
-## 为什么要关注这个？
-
-说实话，刚开始我也有点懵。{request.topic}听起来好像很高大上，但其实和我们日常生活息息相关。
-
-比如：
-
-- 想不想提高工作效率？
-- 想不想用更少的时间做更多事？
-- 想不想在同龄人中脱颖而出？
-
-## 我的亲身经历
-
-上周我尝试了一个新方法，就是利用{request.topic}来解决一个困扰我很久的问题。
-
-结果你猜怎么着？
-
-竟然在半天内搞定了之前需要两天才能完成的事情！😱
-
-## 怎么操作？
-
-其实特别简单，只需要三步：
-
-### 第一步：准备工作
-先搞清楚自己的需求，不要盲目开始。
-
-### 第二步：学习基础
-了解核心概念，不需要太深入，够用就行。
-
-### 第三步：实践验证
-边做边学，在实践中不断完善。
-
-## 小贴士
-
-- 别怕犯错，错误是最好的老师
-- 保持好奇，多问为什么
-- 分享交流，和他人一起进步
-
-## 写在最后
-
-{request.topic}并不难，关键是要开始行动。
-
-> "千里之行，始于足下。"
-
-希望这篇文章对你有帮助，有问题欢迎在评论区交流！👋
-""",
-                "opinion": f"""# {request.title}
-
-说实话，我对{request.topic}有自己的一些看法，可能和其他人不太一样，但我想说句心里话。
-
-## 行业的现状
-
-现在大家都在谈论{request.topic},仿佛只要掌握了它就能立刻成功。
-
-但我认为，**这种想法是危险的**。
-
-## 为什么这么说？
-
-### 1. 过度宣传
-很多人把{request.topic}吹得太神了，仿佛它是什么万能钥匙。
-
-但现实是：
-
-- 很多功能根本用不上
-- 学习成本远超预期
-- 实际效果大打折扣
-
-### 2. 忽视基础
-为了追求所谓的"热点"，很多人连基础都没打牢就急着上项目。
-
-结果是：
-
-- 项目质量堪忧
-- 后期维护成本高
-- 最终还是要重头再来
-
-## 我的观点
-
-{request.topic}确实有价值，但不是万能的。
-
-**真正的价值在于：**
-
-- 解决实际问题，而不是追热点
-- 提升效率，而不是增加复杂度
-- 长期规划，而不是短期利益
-
-## 给大家的建议
-
-如果你在考虑要不要学习{request.topic}，我的建议是：
-
-1. **先问自己为什么**：真的是需要，还是只是跟风？
-2. **评估投入产出**：值得花时间吗？
-3. **找到最佳实践**：别自己瞎折腾，看看别人怎么做
-
-## 总结
-
-不要被表面现象迷惑，要用批判性思维看待问题。
-
-{request.topic}有它的价值，但也要理性对待。
-
-> "独立思考，比盲目跟风更重要。"
-
----
-*以上纯属个人观点，欢迎理性讨论。*
-"""
-            }
-
-            template = style_templates.get(request.style, style_templates["professional"])
-            content = template.replace("{request.topic}", request.topic)
-            summary = content[:200] + "..." if len(content) > 200 else content
-
-            return ContentResponse(
-                content=content,
-                summary=summary,
-                quality_score=75.0,
-                sources=[request.topic]
+        friendly = str(e).strip()
+        if "Timeout" in type(e).__name__:
+            current_url = locals().get("base_url") or ""
+            current_model = locals().get("model") or ""
+            friendly = (
+                f"上游 Chat Completions 超时。当前 API 地址 {current_url}，模型 {current_model}。"
+                "该网关模型列表可能仍可用，但正文生成上游无响应。请更换其他平台正在使用的 Base URL。"
             )
-
+        elif not friendly:
+            friendly = "AI 正文生成失败，请检查模型配置或稍后重试"
         raise HTTPException(
             status_code=502,
             detail={
-                "message": "AI 正文生成失败，请检查模型配置或稍后重试",
+                "message": friendly,
                 "error_type": "ai_generate_content_failed",
-                "allow_mock_fallback": False,
                 "debug_error": str(e) if settings.DEBUG else None,
             }
         )
@@ -679,7 +1147,7 @@ async def generate_batch_articles(request: BatchArticleRequest, db: AsyncSession
         
         # 创建自定义 httpx 客户端
         http_client = httpx.AsyncClient(
-            verify=False,
+            verify=True,
             timeout=httpx.Timeout(120.0, connect=10.0, read=60.0, write=60.0),
             follow_redirects=True,
             trust_env=False,
@@ -689,7 +1157,7 @@ async def generate_batch_articles(request: BatchArticleRequest, db: AsyncSession
         base_url = config.base_url or "https://api.deepseek.com/v1"
         
         async with AsyncOpenAI(
-            api_key=config.api_key,
+            api_key=api_key,
             base_url=base_url,
             http_client=http_client
         ) as client:
@@ -764,27 +1232,19 @@ async def generate_batch_articles(request: BatchArticleRequest, db: AsyncSession
 
 
 def _assess_quality(content: str) -> float:
-    """评估文章质量"""
-    score = 70.0
-    
-    # 检查字数
-    word_count = len(content)
-    if 800 <= word_count <= 3000:
-        score += 10
-    elif word_count < 500:
-        score -= 20
-    
-    # 检查结构
+    """兼容旧调用：使用统一的确定性内容价值评估。"""
     import re
-    if re.search(r'#+\s+', content):
-        score += 10
-    
-    # 检查段落数量
-    paragraphs = content.split('\n\n')
-    if len(paragraphs) >= 3:
-        score += 10
-    
-    return min(100.0, max(0.0, score))
+
+    heading = re.search(r"^#{1,3}\s+(.+)$", content or "", flags=re.MULTILINE)
+    title = heading.group(1).strip() if heading else content_quality_service.build_summary(content, limit=30)
+    summary = content_quality_service.build_summary(content)
+    return float(
+        content_quality_service.evaluate(
+            title=title or "未命名文章",
+            summary=summary,
+            content=content,
+        )["score"]
+    )
 
 
 @router.post("/auto-generate", response_model=dict)
@@ -833,19 +1293,6 @@ async def auto_generate(request: AutoGenerateRequest, db: AsyncSession = Depends
                 },
             }
 
-            if request.enable_wechat_publish:
-                access_token = await wechat_service.get_access_token(app_id="", app_secret="")
-                draft_id = await wechat_service.create_draft(
-                    access_token=access_token,
-                    title=selected_title,
-                    author="拾贝猫",
-                    digest=generated.get("summary", ""),
-                    content=generated.get("content", ""),
-                    cover_media_id="",
-                )
-                result["steps"].append({"step": 3, "status": "completed", "draft_id": draft_id})
-                result["wechat_draft_id"] = draft_id
-
             return result
 
         # 从数据库获取配置
@@ -873,7 +1320,7 @@ async def auto_generate(request: AutoGenerateRequest, db: AsyncSession = Depends
 
         # 创建自定义 httpx 客户端（修复 Windows SSL 问题）
         http_client = httpx.AsyncClient(
-            verify=False,  # 禁用 SSL 验证（开发环境）
+            verify=True,  # 始终启用 TLS 证书验证
             timeout=httpx.Timeout(300.0, connect=10.0),  # 增加到300秒，生成正文需要更长时间
             follow_redirects=True,
             trust_env=False,
@@ -881,7 +1328,7 @@ async def auto_generate(request: AutoGenerateRequest, db: AsyncSession = Depends
         
         # 创建OpenAI客户端（使用async with自动管理连接）
         async with AsyncOpenAI(
-            api_key=config.api_key,
+            api_key=api_key,
             base_url=base_url,
             http_client=http_client
         ) as client:
@@ -929,7 +1376,7 @@ click_rate为预测点击率（0-100）"""
 
             length_map = {
                 "short": "800-1000字",
-                "medium": "1500-2000字",
+                "medium": "1200-1800字",
                 "long": "2500-3000字"
             }
 
@@ -974,43 +1421,6 @@ click_rate为预测点击率（0-100）"""
         result["steps"][2]["status"] = "completed"
         result["steps"][2]["image_path"] = image_path
         logger.info(f"封面图处理完成: {image_path}")
-        
-        # 步骤4: 发布到微信（可选）
-        if request.enable_wechat_publish:
-            result["steps"].append({"step": 4, "status": "running", "message": "正在发布到微信..."})
-            
-            if not config.wechat_app_id or not config.wechat_app_secret:
-                raise HTTPException(status_code=400, detail="未配置微信AppID和AppSecret")
-            
-            # 获取access_token
-            access_token = await wechat_service.get_access_token(
-                app_id=config.wechat_app_id,
-                app_secret=config.wechat_app_secret
-            )
-            
-            # 上传封面图
-            media_id = ""
-            if image_path:
-                media_id = await wechat_service.upload_media(
-                    access_token=access_token,
-                    media_type="image",
-                    file_path=image_path
-                )
-                result["steps"][3]["media_id"] = media_id
-            
-            # 创建草稿
-            draft_id = await wechat_service.create_draft(
-                access_token=access_token,
-                title=selected_title,
-                author="拾贝猫",
-                digest=summary,
-                content=article_content,
-                cover_media_id=media_id
-            )
-            
-            result["steps"][3]["status"] = "completed"
-            result["wechat_draft_id"] = draft_id
-            logger.info(f"微信草稿创建完成: {draft_id}")
         
         result["success"] = True
         result["article"] = {
@@ -1057,10 +1467,10 @@ async def get_ai_providers(db: AsyncSession = Depends(get_db)):
             {
                 "id": "openai",
                 "name": "OpenAI",
-                "display_name": "OpenAI GPT",
-                "description": "业界领先的AI模型，质量稳定",
+                "display_name": "OpenAI 兼容（含中转站）",
+                "description": "Chat Completions / Responses 兼容协议；填中转 Base URL 与渠道模型名（如 gpt-5-nano）",
                 "configured": False,
-                "model": "gpt-4-turbo-preview",
+                "model": "gpt-5-nano",
                 "base_url": "https://api.openai.com/v1"
             },
             {
@@ -1106,6 +1516,43 @@ async def get_ai_providers(db: AsyncSession = Depends(get_db)):
 
 # ========== 兼容性路由 ==========
 
+async def _title_demand_signal(db: AsyncSession, title: str) -> Dict[str, Any]:
+    """计算标题的搜索需求命中信号（透明权重，未命中不扣分）。
+
+    需求词来自 hotspots 表中 source='search_suggest' 的 active 词
+    （360/Bing 联想长尾词）。命中 = 标题包含需求词；+4 分/词，上限 +8。
+    绝不因词池查询失败阻断评分：任何异常都返回零 bonus。
+    """
+    empty: Dict[str, Any] = {
+        "hit_words": [],
+        "bonus": 0,
+        "ai_raw_score": None,
+        "source": "360/Bing 搜索联想",
+        "trust_level": "proxy",
+    }
+    try:
+        from ..models.hotspot import Hotspot as _Hotspot
+        rows = await db.execute(
+            select(_Hotspot.title).where(
+                _Hotspot.source == "search_suggest",
+                _Hotspot.is_active == True,  # noqa: E712
+            ).limit(200)
+        )
+        demand_words = [r[0] for r in rows.all() if r[0]]
+    except Exception as e:  # noqa: BLE001
+        logger.info("需求词池查询失败，跳过需求维度: %s", type(e).__name__)
+        return dict(empty)
+
+    hits = sorted(
+        {w for w in demand_words if w and w in (title or "")},
+        key=lambda x: -len(x),
+    )
+    signal = dict(empty)
+    signal["hit_words"] = hits
+    signal["bonus"] = min(len(hits) * 4, 8)
+    return signal
+
+
 @router.post("/score-title", response_model=TitleScoreResponse)
 async def score_title(request: TitleScoreRequest, db: AsyncSession = Depends(get_db)):
     """
@@ -1126,29 +1573,17 @@ async def score_title(request: TitleScoreRequest, db: AsyncSession = Depends(get
         评分结果和建议
     """
     try:
-        # 从数据库获取配置
-        config = await get_config_from_db(db)
-        if not config or not config.api_key:
-            raise HTTPException(status_code=400, detail="请先在系统设置中配置AI参数")
-        
+        api_key, base_url, model = await resolve_ai_runtime_config(
+            db,
+            request.model,
+            request.base_url,
+            request.api_key,
+            request.ai_provider,
+        )
+
         logger.info(f"评分标题: {request.title}")
-        
-        model = request.model or config.model or "deepseek-chat"
-        base_url = config.base_url or "https://api.deepseek.com/v1"
-        
-        # 创建AI客户端
-        http_client = httpx.AsyncClient(
-            verify=False,
-            timeout=httpx.Timeout(60.0, connect=10.0),
-            trust_env=False,
-        )
-        
-        client = AsyncOpenAI(
-            api_key=config.api_key,
-            base_url=base_url,
-            http_client=http_client
-        )
-        
+        logger.info(f"使用AI模型: {model}, API地址: {base_url}")
+
         # 构建评分提示词
         topic_context = f"文章主题：{request.topic}\n" if request.topic else ""
         prompt = f"""请作为资深自媒体运营专家，对以下标题进行专业评分。
@@ -1179,22 +1614,19 @@ async def score_title(request: TitleScoreRequest, db: AsyncSession = Depends(get
 
 注意：click_rate是基于标题质量的预估点击率，优秀标题可达15-25%，普通标题5-10%，较差标题<5%"""
 
-        # 调用AI
-        response = await client.chat.completions.create(
+        content = await _chat_completion_text(
+            api_key=api_key,
+            base_url=base_url,
             model=model,
             messages=[
                 {"role": "system", "content": "你是资深自媒体运营专家，擅长标题优化和流量分析。只返回JSON格式数据，不要任何额外说明。"},
-                {"role": "user", "content": prompt}
+                {"role": "user", "content": prompt},
             ],
             temperature=0.3,
-            max_tokens=800
+            max_tokens=800,
+            timeout=60.0,
         )
-        
-        await http_client.aclose()
-        
-        # 解析AI响应
-        content = response.choices[0].message.content
-        
+
         # 提取JSON
         try:
             # 尝试直接解析
@@ -1213,63 +1645,42 @@ async def score_title(request: TitleScoreRequest, db: AsyncSession = Depends(get
         for field in required_fields:
             if field not in result:
                 result[field] = [] if field == 'suggestions' else {} if field == 'dimensions' else 0
-        
+
+        # ── 搜索需求命中维度（透明加分，未命中不扣分）──
+        # 需求词池 = search_suggest 热点的 active 词（360/Bing 联想长尾词）。
+        # 命中 = 标题包含需求词；+4 分/词，上限 +8。AI 原始分保留在
+        # demand_signal.ai_raw_score，总分为 ai_raw_score + bonus 封顶 100。
+        demand_signal = await _title_demand_signal(db, request.title)
+        if demand_signal["bonus"] > 0:
+            ai_raw = int(result['score'] or 0)
+            result['score'] = min(100, ai_raw + demand_signal["bonus"])
+            result['suggestions'] = list(result.get('suggestions') or [])
+            result['suggestions'].insert(
+                0,
+                f"标题命中搜索需求词 {('、'.join(demand_signal['hit_words']))}，"
+                f"需求维度 +{demand_signal['bonus']} 分（AI 原始分 {ai_raw}）。",
+            )
+
         logger.info(f"标题评分完成: {request.title[:20]}... 得分: {result['score']}")
-        
+
         return TitleScoreResponse(
             score=result['score'],
             click_rate=result['click_rate'],
             analysis=result['analysis'],
             dimensions=result['dimensions'],
-            suggestions=result['suggestions']
+            suggestions=result['suggestions'],
+            demand_signal=demand_signal,
         )
         
     except HTTPException:
         raise
     except Exception as e:
         logger.error(f"标题评分失败: {str(e)}")
-        # 返回一个默认响应而不是报错
-        return TitleScoreResponse(
-            score=70,
-            click_rate=8.5,
-            analysis="评分服务暂时不可用，建议标题保持简洁明了，突出核心价值。",
-            dimensions={
-                "吸引力": 14,
-                "清晰度": 15,
-                "长度": 13,
-                "关键词": 14,
-                "数字化": 14
+        raise HTTPException(
+            status_code=502,
+            detail={
+                "message": "AI 标题评分失败，请检查模型配置或稍后重试",
+                "error_type": "ai_score_title_failed",
+                "debug_error": str(e) if settings.DEBUG else None,
             },
-            suggestions=[
-                "标题控制在15-25字之间",
-                "使用数字增强说服力",
-                "添加情感触发词提升点击率",
-                "明确文章核心卖点"
-            ]
         )
-
-
-# ========== 兼容性路由 ==========
-
-# 为了向后兼容,添加 /api/unified-ai/providers 路由别名
-# 这是因为历史原因,前端代码可能使用 /api/unified-ai/providers 路径
-
-providers_alias_router = APIRouter()
-
-
-@providers_alias_router.get("/providers", response_model=List[Dict[str, Any]])
-async def get_ai_providers_alias(db: AsyncSession = Depends(get_db)):
-    """
-    获取AI提供商列表 (兼容性路由)
-
-    这是 /api/ai/providers 的别名,用于向后兼容
-    实际功能由 get_ai_providers() 函数实现
-
-    Returns:
-        AI提供商列表
-    """
-    return await get_ai_providers(db)
-
-
-# 注意:此路由需要在 main.py 中单独注册
-# app.include_router(providers_alias_router, prefix="/api/unified-ai", tags=["AI服务-兼容"])

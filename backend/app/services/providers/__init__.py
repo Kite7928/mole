@@ -16,12 +16,8 @@ class AIProvider(str, Enum):
     GEMINI = "gemini"
     QWEN = "qwen"
     MOONSHOT = "moonshot"
-    OLLAMA = "ollama"
-    VOLCENGINE = "volcengine"
-    ALIBABA_BAILIAN = "alibaba_bailian"
-    SILICONFLOW = "siliconflow"
-    OPENROUTER = "openrouter"
     ZHIPU = "zhipu"
+    STEPFUN = "stepfun"
 
 
 class RotationStrategy(str, Enum):

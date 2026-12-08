@@ -95,7 +95,7 @@ class GeminiProvider(BaseAIProvider):
         temperature: float = 0.7,
         max_tokens: int = 4000
     ) -> AsyncGenerator[str, None]:
-        """流式生成AI响应 - Gemini暂不支持，模拟流式"""
+        """流式生成AI响应 - Gemini 兼容流式输出"""
         response = await self.generate(messages, model, temperature, max_tokens)
         for char in response.content:
             yield char

@@ -86,10 +86,10 @@ class ClaudeProvider(BaseAIProvider):
         temperature: float = 0.7,
         max_tokens: int = 4000
     ) -> AsyncGenerator[str, None]:
-        """流式生成AI响应 - Claude暂不支持，模拟流式"""
-        # Claude不直接支持流式，先生成完整响应
+        """流式生成AI响应 - Claude 兼容流式输出"""
+        # Claude 不直接支持当前封装的流式接口，先生成完整真实响应
         response = await self.generate(messages, model, temperature, max_tokens)
-        # 逐字返回模拟流式
+        # 逐字返回真实响应内容
         for char in response.content:
             yield char
 

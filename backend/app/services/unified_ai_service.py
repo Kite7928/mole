@@ -5,6 +5,7 @@
 """
 
 from typing import List, Dict, Any, AsyncGenerator, Optional
+import json
 import random
 import asyncio
 import tiktoken
@@ -41,8 +42,8 @@ class NoAvailableProviderError(AIProviderError):
 # 提供商默认配置映射
 DEFAULT_PROVIDER_CONFIGS = {
     AIProvider.OPENAI: {
-        "base_url": "https://api.openai.com/v1",
-        "model": "gpt-4-turbo-preview",
+        "base_url": settings.OPENAI_BASE_URL,
+        "model": settings.OPENAI_MODEL,
         "env_key": "OPENAI_API_KEY"
     },
     AIProvider.DEEPSEEK: {
@@ -70,15 +71,15 @@ DEFAULT_PROVIDER_CONFIGS = {
         "model": "moonshot-v1-8k",
         "env_key": "MOONSHOT_API_KEY"
     },
-    AIProvider.OLLAMA: {
-        "base_url": "http://localhost:11434/v1",
-        "model": "llama2",
-        "env_key": None  # Ollama 不需要 API Key
-    },
     AIProvider.ZHIPU: {
         "base_url": "https://open.bigmodel.cn/api/paas/v4",
         "model": "glm-4-flash",
         "env_key": "ZHIPU_API_KEY"
+    },
+    AIProvider.STEPFUN: {
+        "base_url": "https://api.stepfun.com/v1",
+        "model": "step-2-mini",
+        "env_key": "STEPFUN_API_KEY"
     },
 }
 
@@ -100,28 +101,36 @@ class UnifiedAIService:
         self._db_configs: Dict[str, Dict[str, Any]] = {}
 
     async def _load_db_configs(self) -> Dict[str, Dict[str, Any]]:
-        """从数据库加载AI提供商配置（包含真实API Key）"""
+        """从数据库加载 AI 元数据；运行时凭据始终来自环境变量。"""
         try:
             async with async_session_maker() as db:
                 from ..models.ai_provider_config import AIProviderConfig
-                result = await db.execute(
-                    select(AIProviderConfig).where(AIProviderConfig.api_key.isnot(None))
-                )
+
+                result = await db.execute(select(AIProviderConfig))
                 configs = result.scalars().all()
-                result_dict = {}
+                loaded: Dict[str, Dict[str, Any]] = {}
                 for cfg in configs:
-                    result_dict[cfg.provider] = {
+                    api_protocol = "auto"
+                    if cfg.extra_config:
+                        try:
+                            payload = json.loads(cfg.extra_config)
+                            if isinstance(payload, dict):
+                                candidate = payload.get("api_protocol")
+                                if candidate in {"auto", "chat_completions", "responses", "gemini"}:
+                                    api_protocol = candidate
+                        except (TypeError, ValueError, json.JSONDecodeError):
+                            api_protocol = "auto"
+                    loaded[cfg.provider] = {
                         "provider": cfg.provider,
-                        "api_key": cfg.api_key,
-                        "has_api_key": bool(cfg.api_key),
                         "base_url": cfg.base_url,
                         "model": cfg.model,
                         "is_enabled": cfg.is_enabled,
                         "is_default": cfg.is_default,
+                        "api_protocol": api_protocol,
                     }
-                return result_dict
-        except Exception as e:
-            logger.warning(f"从数据库加载配置失败: {e}，将使用环境变量配置")
+                return loaded
+        except Exception:
+            logger.warning("从数据库加载 AI 元数据失败，将使用环境变量默认配置")
             return {}
 
     def _get_api_key(self, provider: AIProvider, default_config: Dict[str, Any]) -> Optional[str]:
@@ -131,7 +140,14 @@ class UnifiedAIService:
             return getattr(settings, env_key_name, None)
         return None
 
-    def _init_provider(self, provider_type: AIProvider, api_key: str, base_url: str, model: str):
+    def _init_provider(
+        self,
+        provider_type: AIProvider,
+        api_key: str,
+        base_url: str,
+        model: str,
+        api_protocol: str = "auto",
+    ):
         """初始化单个提供商"""
         if provider_type == AIProvider.GEMINI:
             self.providers[provider_type] = GeminiProvider(
@@ -146,13 +162,12 @@ class UnifiedAIService:
             )
         else:
             # OpenAI 兼容格式
-            needs_api_key = provider_type != AIProvider.OLLAMA
             self.providers[provider_type] = OpenAICompatibleProvider(
                 provider_type=provider_type,
                 api_key=api_key,
                 base_url=base_url,
                 default_model=model,
-                needs_api_key=needs_api_key
+                api_protocol=api_protocol,
             )
 
     async def initialize(self):
@@ -175,17 +190,18 @@ class UnifiedAIService:
 
             if db_config and db_config.get("is_enabled"):
                 # 使用数据库配置的API Key、URL和模型
-                api_key = db_config.get("api_key") or self._get_api_key(provider_type, default_config)
-                if api_key or provider_type == AIProvider.OLLAMA:
+                api_key = self._get_api_key(provider_type, default_config)
+                if api_key:
                     base_url = db_config.get("base_url") or default_config["base_url"]
                     # 优先使用数据库中的模型配置
                     model = db_config.get("model") or default_config["model"]
-                    self._init_provider(provider_type, api_key, base_url, model)
-                    logger.info(f"已初始化 {provider_id}（模型: {model}）")
+                    api_protocol = db_config.get("api_protocol") or "auto"
+                    self._init_provider(provider_type, api_key, base_url, model, api_protocol)
+                    logger.info(f"已初始化 {provider_id}（模型: {model}，协议: {api_protocol}）")
             else:
                 # 使用环境变量配置
                 api_key = self._get_api_key(provider_type, default_config)
-                if api_key or provider_type == AIProvider.OLLAMA:
+                if api_key:
                     base_url = default_config["base_url"]
                     model = default_config["model"]
                     self._init_provider(provider_type, api_key, base_url, model)
@@ -201,30 +217,29 @@ class UnifiedAIService:
         self.providers.clear()
         await self.initialize()
 
+    def _get_default_provider(self) -> AIProvider | None:
+        for provider_id, config in self._db_configs.items():
+            if not config.get("is_default"):
+                continue
+            try:
+                provider = AIProvider(provider_id)
+            except ValueError:
+                continue
+            if provider in self.providers and self.providers[provider].is_available:
+                return provider
+        return None
+
     def _get_available_providers(self) -> List[AIProvider]:
         """获取所有可用的提供商（默认提供商排在最前面）"""
-        available = []
-        default_provider = None
-
-        # 找出默认提供商
-        for provider_id, config in self._db_configs.items():
-            if config.get("is_default"):
-                try:
-                    default_provider = AIProvider(provider_id)
-                    break
-                except ValueError:
-                    continue
-
-        # 收集所有可用提供商
-        for provider_type, provider in self.providers.items():
-            if provider.is_available:
-                available.append(provider_type)
-
-        # 将默认提供商移到最前面
+        available = [
+            provider_type
+            for provider_type, provider in self.providers.items()
+            if provider.is_available
+        ]
+        default_provider = self._get_default_provider()
         if default_provider and default_provider in available:
             available.remove(default_provider)
             available.insert(0, default_provider)
-
         return available
 
     def _get_next_provider(self) -> AIProvider | None:
@@ -281,7 +296,7 @@ class UnifiedAIService:
         provider: AIProvider | None = None,
         model: str | None = None,
         temperature: float = 0.7,
-        max_tokens: int = 4000,
+        max_tokens: int | None = None,
         max_retries: int = 3,
         use_cache: bool = True
     ) -> AIResponse:
@@ -293,13 +308,15 @@ class UnifiedAIService:
             provider: 指定提供商（可选）
             model: 指定模型（可选）
             temperature: 温度参数
-            max_tokens: 最大token数
+            max_tokens: 最大输出 token；默认取 OPENAI_MAX_OUTPUT_TOKENS（中转站 3k 上限）
             max_retries: 最大重试次数
             use_cache: 是否使用缓存
 
         Returns:
             AIResponse: AI响应结果
         """
+        if max_tokens is None:
+            max_tokens = settings.OPENAI_MAX_OUTPUT_TOKENS
         if not self._initialized:
             await self.initialize()
 
@@ -312,30 +329,35 @@ class UnifiedAIService:
                 return cached_response
 
         last_error = None
-        specified_provider = provider
-        specified_model = model
+        explicit_provider = provider is not None
+        preferred_provider = provider or self._get_default_provider()
+        preferred_model = model
+        if preferred_provider is not None and preferred_model is None:
+            preferred_config = self._db_configs.get(preferred_provider.value) or {}
+            preferred_model = preferred_config.get("model")
+        active_provider = preferred_provider
 
         for attempt in range(max_retries):
             try:
-                # 如果没有指定提供商，使用轮询策略
-                if specified_provider is None:
-                    provider = self._get_next_provider()
-                    if provider is None:
+                if active_provider is None or (not explicit_provider and attempt > 0):
+                    active_provider = self._get_next_provider()
+                    if active_provider is None:
                         raise NoAvailableProviderError("没有可用的AI提供商")
 
-                provider_instance = self.providers.get(provider)
+                provider_instance = self.providers.get(active_provider)
                 if not provider_instance or not provider_instance.is_available:
-                    logger.warning(f"提供商 {provider.value} 不可用，尝试下一个")
+                    logger.warning(f"提供商 {active_provider.value} 不可用，尝试下一个")
+                    if explicit_provider:
+                        raise NoAvailableProviderError(f"指定的 AI 提供商不可用: {active_provider.value}")
+                    active_provider = None
                     continue
 
-                # 获取模型（使用局部变量，避免修改外部参数）
-                current_model = specified_model
+                current_model = preferred_model if active_provider == preferred_provider else None
                 if current_model is None:
                     current_model = provider_instance.get_default_model()
 
-                logger.info(f"调用 {provider.value}，模型: {current_model} (尝试 {attempt + 1}/{max_retries})")
+                logger.info(f"调用 {active_provider.value}，模型: {current_model} (尝试 {attempt + 1}/{max_retries})")
 
-                # 调用提供商生成响应
                 response = await provider_instance.generate(
                     messages=messages,
                     model=current_model,
@@ -343,7 +365,6 @@ class UnifiedAIService:
                     max_tokens=max_tokens
                 )
 
-                # 过滤敏感词
                 sensitive_words = check_sensitive_words(response.content)
                 if sensitive_words:
                     logger.info(f"检测到敏感词: {', '.join(sensitive_words)}")
@@ -355,7 +376,6 @@ class UnifiedAIService:
                     "sensitive_words_list": sensitive_words
                 }
 
-                # 存入缓存
                 if use_cache:
                     ai_response_cache.set(cache_key, response)
 
@@ -363,13 +383,12 @@ class UnifiedAIService:
 
             except Exception as e:
                 last_error = e
-                logger.error(f"调用 {provider.value if provider else '未知提供商'} 失败: {str(e)}")
+                logger.error(f"调用 {active_provider.value if active_provider else '未知提供商'} 失败: {str(e)}")
 
-                # 如果是指定的提供商失败，不重试
-                if specified_provider is not None:
-                    raise AIProviderError(f"指定的提供商 {specified_provider.value} 调用失败: {e}")
+                if explicit_provider and preferred_provider is not None:
+                    raise AIProviderError(f"指定的提供商 {preferred_provider.value} 调用失败: {e}")
 
-                # 等待后重试
+                active_provider = None
                 await asyncio.sleep(1 * (attempt + 1))
 
         # 所有重试都失败
@@ -381,7 +400,7 @@ class UnifiedAIService:
         provider: AIProvider | None = None,
         model: str | None = None,
         temperature: float = 0.7,
-        max_tokens: int = 4000
+        max_tokens: int | None = None
     ) -> AsyncGenerator[str, None]:
         """
         流式生成AI响应
@@ -396,11 +415,13 @@ class UnifiedAIService:
         Yields:
             str: 生成的文本片段
         """
+        if max_tokens is None:
+            max_tokens = settings.OPENAI_MAX_OUTPUT_TOKENS
         if not self._initialized:
             await self.initialize()
 
         if provider is None:
-            provider = self._get_next_provider()
+            provider = self._get_default_provider() or self._get_next_provider()
 
         if provider is None:
             raise NoAvailableProviderError("没有可用的AI提供商")
@@ -410,7 +431,8 @@ class UnifiedAIService:
             raise AIProviderError(f"未知的提供商: {provider.value}")
 
         if model is None:
-            model = provider_instance.get_default_model()
+            preferred_config = self._db_configs.get(provider.value) or {}
+            model = preferred_config.get("model") or provider_instance.get_default_model()
 
         async for chunk in provider_instance.generate_stream(
             messages=messages,
