@@ -61,7 +61,7 @@ def resolve_database_url(root: Path, backend: Path) -> str | None:
     return value
 
 
-def sqlite_path_from_url(url: str | None, backend: Path) -> Path | None:
+def sqlite_path_from_url(url: str | None, root: Path) -> Path | None:
     if not url:
         return None
     for prefix in SQLITE_PREFIXES:
@@ -74,7 +74,8 @@ def sqlite_path_from_url(url: str | None, backend: Path) -> Path | None:
         return None
     path = Path(raw_path)
     if not path.is_absolute():
-        path = backend / path
+        # 与 app.core.config.normalize_database_url 保持一致：相对路径按项目根解析。
+        path = root / path
     return path
 
 
@@ -189,7 +190,7 @@ def main() -> int:
         digest, changed = "", 1
 
     head = find_alembic_head(backend / "alembic" / "versions")
-    db_path = sqlite_path_from_url(resolve_database_url(root, backend), backend)
+    db_path = sqlite_path_from_url(resolve_database_url(root, backend), root)
     db_at_head, admin_exists = inspect_database(db_path, head)
 
     print(f"REQ_HASH={digest}")
