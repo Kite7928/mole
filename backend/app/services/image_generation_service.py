@@ -9,6 +9,7 @@ from ..core.config import settings
 from ..core.logger import logger
 from .cache import ai_response_cache
 from .image_provider_manager import image_provider_manager
+from .prompt_templates import get_cover_prompt
 
 
 class ImageGenerationService:
@@ -38,8 +39,7 @@ class ImageGenerationService:
         """
         try:
             if not settings.DALL_E_API_KEY:
-                logger.warning("DALL-E API key not configured")
-                return await self._get_mock_images(prompt, n)
+                raise RuntimeError("DALL-E API key not configured")
 
             size = size or settings.DALL_E_SIZE
             quality = quality or settings.DALL_E_QUALITY
@@ -79,8 +79,7 @@ class ImageGenerationService:
 
         except Exception as e:
             logger.error(f"Error generating with DALL-E: {str(e)}")
-            logger.warning(f"DALL-E API 失败，降级到本地图片生成")
-            return await self._get_mock_images(prompt, n)
+            raise
 
     async def generate_with_midjourney(
         self,
@@ -101,8 +100,7 @@ class ImageGenerationService:
         """
         try:
             if not settings.MIDJOURNEY_API_KEY:
-                logger.warning("Midjourney API key not configured")
-                return await self._get_mock_images(prompt, n)
+                raise RuntimeError("Midjourney API key not configured")
 
             # 调用Midjourney API
             url = f"{settings.MIDJOURNEY_BASE_URL}/imagine"
@@ -135,8 +133,7 @@ class ImageGenerationService:
 
         except Exception as e:
             logger.error(f"Error generating with Midjourney: {str(e)}")
-            logger.warning(f"Midjourney API 失败，降级到本地图片生成")
-            return await self._get_mock_images(prompt, n)
+            raise
 
     async def generate_with_stable_diffusion(
         self,
@@ -161,8 +158,7 @@ class ImageGenerationService:
         """
         try:
             if not settings.STABLE_DIFFUSION_API_KEY:
-                logger.warning("Stable Diffusion API key not configured")
-                return await self._get_mock_images(prompt, n)
+                raise RuntimeError("Stable Diffusion API key not configured")
 
             # 调用Stable Diffusion API
             url = f"{settings.STABLE_DIFFUSION_BASE_URL}/text-to-image/{settings.STABLE_DIFFUSION_MODEL}"
@@ -199,8 +195,7 @@ class ImageGenerationService:
 
         except Exception as e:
             logger.error(f"Error generating with Stable Diffusion: {str(e)}")
-            logger.warning(f"Stable Diffusion API 失败，降级到本地图片生成")
-            return await self._get_mock_images(prompt, n)
+            raise
 
     async def generate_with_gemini(
         self,
@@ -221,8 +216,7 @@ class ImageGenerationService:
         """
         try:
             if not settings.GEMINI_API_KEY:
-                logger.warning("Gemini API key not configured")
-                return await self._get_mock_images(prompt, n)
+                raise RuntimeError("Gemini API key not configured")
 
             # 调用第三方 Gemini API（兼容 OpenAI 格式）
             url = f"{settings.GEMINI_BASE_URL}/images/generations"
@@ -257,8 +251,7 @@ class ImageGenerationService:
 
         except Exception as e:
             logger.error(f"Error generating with Gemini: {str(e)}")
-            logger.warning(f"Gemini API 失败，降级到本地图片生成")
-            return await self._get_mock_images(prompt, n)
+            raise
 
     async def generate_with_cogview(
         self,
@@ -279,8 +272,7 @@ class ImageGenerationService:
         """
         try:
             if not settings.COGVIEW_API_KEY:
-                logger.warning("Cogview API key not configured")
-                return await self._get_mock_images(prompt, n)
+                raise RuntimeError("Cogview API key not configured")
 
             # 智谱AI的API格式
             url = settings.COGVIEW_BASE_URL
@@ -317,9 +309,7 @@ class ImageGenerationService:
 
         except Exception as e:
             logger.error(f"Error generating with Cogview: {str(e)}")
-            logger.warning(f"Cogview API 失败，降级到本地图片生成")
-            # 降级到本地图片生成
-            return await self._get_mock_images(prompt, n)
+            raise
 
     async def generate_article_cover(
         self,
@@ -341,14 +331,17 @@ class ImageGenerationService:
         # 首先尝试使用新的图片提供商管理器
         try:
             from ..core.database import async_session_maker
-            from pathlib import Path
+            prompt = get_cover_prompt(topic, style=style, language="zh")
             async with async_session_maker() as db:
                 cover_path = await image_provider_manager.generate_cover(
                     db=db,
                     title=topic,
+                    raw_prompt=prompt,
+                    provider_type=provider,
                     width=900,
                     height=500,
-                    style=style
+                    style=style,
+                    negative_prompt="text, letters, watermark, logo, QR code, UI, poster layout, collage, deformed hands, duplicated limbs",
                 )
                 if cover_path:
                     logger.info(f"使用新图片提供商生成封面图成功: {cover_path}")
@@ -360,16 +353,12 @@ class ImageGenerationService:
                     url_path = f"uploads/{filename}"
                     return {
                         "url": url_path,
-                        "prompt": topic,
-                        "provider": "image_provider_manager"
+                        "prompt": prompt,
+                        "provider": provider,
                     }
         except Exception as e:
-            logger.warning(f"新图片提供商生成失败，回退到旧方法: {e}")
-
-        # image_provider_manager 失败，使用 mock 图片
-        logger.warning("图片提供商生成失败，使用 mock 图片")
-        results = await self._get_mock_images(topic, 1)
-        return results[0] if results else None
+            logger.error(f"图片提供商生成失败: {e}")
+            raise RuntimeError("图片提供商生成失败") from e
 
     async def generate_batch_article_covers(
         self,
@@ -445,12 +434,12 @@ class ImageGenerationService:
             topic: 文章主题
 
         Returns:
-            推荐的模型 (mock, cogview, dalle)
+            推荐的模型 (cogview, dalle)
         """
-        # 简单主题关键词（使用模拟模式）
+        # 简单主题仍使用真实图片提供商
         simple_keywords = ['测试', '示例', 'demo', 'test', '简单', '基础', '入门']
         if any(keyword in topic.lower() for keyword in simple_keywords):
-            return 'mock'
+            return 'cogview'
         
         # 复杂主题关键词（使用DALL-E 3）
         complex_keywords = ['复杂', '详细', '高级', '专业', '深度', 'comprehensive', 'detailed']
@@ -651,7 +640,7 @@ class ImageGenerationService:
                 # 需要下载图片并上传
                 # 这里简化处理，实际使用时需要下载图片
                 logger.info(f"Editing image with DALL-E: {prompt}")
-                return await self._get_mock_images(prompt, 1)[0]
+                raise NotImplementedError("DALL-E image editing requires real upload implementation")
 
             else:
                 raise ValueError(f"Image editing not supported for provider: {provider}")
@@ -659,133 +648,6 @@ class ImageGenerationService:
         except Exception as e:
             logger.error(f"Error editing image: {str(e)}")
             raise
-
-    async def _get_mock_images(
-        self,
-        prompt: str,
-        n: int
-    ) -> List[Dict[str, Any]]:
-        """生成精美的封面图"""
-        from PIL import Image, ImageDraw, ImageFont
-        from pathlib import Path
-        import hashlib
-        import random
-        
-        mock_images = []
-        
-        # 风格配置
-        colors = [
-            '#2C3E50', '#E74C3C', '#3498DB', '#9B59B6', '#1ABC9C', '#F39C12'
-        ]
-        
-        for i in range(n):
-            try:
-                # 选择颜色
-                bg_color = random.choice(colors)
-                text_color = '#FFFFFF' if bg_color != '#ECF0F1' else '#2C3E50'
-                accent_color = random.choice(colors)
-                
-                # 创建图片
-                img = Image.new('RGB', (900, 500), color=bg_color)
-                draw = ImageDraw.Draw(img)
-                
-                # 添加装饰图案
-                for j in range(5):
-                    x = random.randint(0, 100)
-                    y = random.randint(0, 100)
-                    r = random.randint(5, 20)
-                    draw.ellipse([x-r, y-r, x+r, y+r], fill=accent_color)
-                
-                for j in range(5):
-                    x = random.randint(800, 900)
-                    y = random.randint(400, 500)
-                    r = random.randint(5, 20)
-                    draw.ellipse([x-r, y-r, x+r, y+r], fill=accent_color)
-                
-                # 添加标题 - 尝试使用支持中文的字体
-                font = None
-                font_paths = [
-                    'C:/Windows/Fonts/simhei.ttf',  # 黑体
-                    'C:/Windows/Fonts/simsun.ttc',  # 宋体
-                    'C:/Windows/Fonts/msyh.ttc',    # 微软雅黑
-                    'C:/Windows/Fonts/arial.ttf',   # Arial
-                ]
-                for font_path in font_paths:
-                    try:
-                        font = ImageFont.truetype(font_path, 50)
-                        break
-                    except:
-                        continue
-                if not font:
-                    font = ImageFont.load_default()
-                
-                # 从提示词中提取文章标题（在单引号之间的中文内容）
-                import re
-                match = re.search(r"about '([^']+)'", prompt)
-                if match:
-                    title = match.group(1)
-                else:
-                    # 降级方案：提取前20个字符
-                    title = prompt[:30] if len(prompt) > 30 else prompt
-                
-                bbox = draw.textbbox((0, 0), title, font=font)
-                text_width = bbox[2] - bbox[0]
-                text_height = bbox[3] - bbox[1]
-                
-                x = (900 - text_width) / 2
-                y = (500 - text_height) / 2 - 30
-                
-                draw.text((x, y), title, fill=text_color, font=font)
-                
-                # 添加副标题 - 使用相同字体但更小字号
-                font_small = None
-                for font_path in font_paths:
-                    try:
-                        font_small = ImageFont.truetype(font_path, 24)
-                        break
-                    except:
-                        continue
-                if not font_small:
-                    font_small = ImageFont.load_default()
-                
-                subtitle = 'AI 智能生成'
-                bbox_small = draw.textbbox((0, 0), subtitle, font=font_small)
-                text_width_small = bbox_small[2] - bbox_small[0]
-                
-                x_small = (900 - text_width_small) / 2
-                draw.text((x_small, 380), subtitle, fill=text_color, font=font_small)
-                
-                # 保存图片（添加时间戳确保唯一性）
-                import time
-                upload_dir = Path(settings.UPLOAD_DIR)
-                upload_dir.mkdir(exist_ok=True)
-                
-                # 使用时间戳 + prompt hash 确保文件名唯一
-                timestamp = int(time.time())
-                filename = f'cover_{timestamp}_{hashlib.md5((prompt + str(i)).encode()).hexdigest()[:8]}.jpg'
-                file_path = upload_dir / filename
-                img.save(file_path, 'JPEG', quality=95)
-                
-                mock_images.append({
-                    'url': f'uploads/{filename}',
-                    'prompt': prompt,
-                    'provider': 'local',
-                    'size': '900x500'
-                })
-                
-                logger.info(f'封面图生成成功: {file_path}')
-                
-            except Exception as e:
-                logger.error(f'生成封面图失败: {str(e)}')
-                # 降级到占位符
-                mock_images.append({
-                    'url': f'https://via.placeholder.com/900x500?text=Cover+{i+1}',
-                    'prompt': prompt,
-                    'provider': 'mock',
-                    'size': '900x500'
-                })
-        
-        return mock_images
 
     async def close(self):
         """关闭客户端"""

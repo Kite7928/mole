@@ -26,6 +26,7 @@ _ALLOWED_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
 
 
 @router.post("/upload")
+@router.post("/upload/", include_in_schema=False)
 async def upload_image(file: UploadFile = File(...)) -> dict:
     suffix = _CONTENT_TYPE_SUFFIX.get(file.content_type or "")
     if suffix is None:

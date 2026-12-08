@@ -21,6 +21,7 @@ class GenerateImagesRequest(BaseModel):
     max_images: int = Field(default=5, ge=1, le=10, description="最多生成图片数")
     language: str = Field(default="zh", description="语言（zh/en）")
     auto_insert: bool = Field(default=True, description="是否自动插入到文章内容")
+    provider: Optional[str] = Field(default=None, description="优先使用的图片提供商")
 
 
 class RegenerateImageRequest(BaseModel):
@@ -77,7 +78,8 @@ async def generate_batch_images(
             style=request.style,
             max_images=request.max_images,
             language=request.language,
-            auto_insert=request.auto_insert
+            auto_insert=request.auto_insert,
+            provider=request.provider,
         )
         
         return result
@@ -199,6 +201,12 @@ async def get_image_styles():
             label="中国风",
             description="水墨画风格，传统文化",
             icon="🎋"
+        ),
+        StyleOption(
+            value="poster",
+            label="新中式海报",
+            description="限定色板海报插画，象征主体+负空间，适合文化与非遗题材",
+            icon="🏮"
         ),
         StyleOption(
             value="cartoon",

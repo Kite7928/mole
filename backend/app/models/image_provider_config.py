@@ -26,9 +26,9 @@ class ImageProviderConfig(Base):
     # 是否设为默认
     is_default = Column(Boolean, default=False)
     
-    # API配置（JSON格式存储）
+    # 非敏感 API 元数据（JSON 格式存储）
     api_config = Column(Text, nullable=True, comment="API配置JSON")
-    # 例如: {"api_key": "xxx", "base_url": "xxx", "model": "xxx"}
+    # 例如: {"base_url": "xxx", "model": "xxx"}；运行时密钥仅来自环境变量
     
     # 默认生成参数
     default_params = Column(Text, nullable=True, comment="默认生成参数JSON")

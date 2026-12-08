@@ -12,160 +12,228 @@ from .image_providers import (
     get_available_providers,
     BaseImageProvider
 )
+from ..core.config import settings
 from ..core.logger import logger
 
 
 class ImageProviderManager:
-    """图片生成提供商管理器"""
-    
+    """图片生成提供商管理器。数据库只存储非敏感元数据。"""
+
+    _SECRET_KEY_MARKERS = ("key", "secret", "token", "password", "credential")
+    _RUNTIME_KEY_BY_PROVIDER = {
+        "tongyi_wanxiang": lambda: settings.COGVIEW_API_KEY or settings.TONGYI_WANXIANG_API_KEY,
+        "pexels": lambda: settings.PEXELS_API_KEY,
+        "leonardo": lambda: settings.LEONARDO_API_KEY,
+        "stable_diffusion": lambda: settings.STABLE_DIFFUSION_API_KEY,
+    }
+
     def __init__(self):
         self._provider_cache: Dict[str, BaseImageProvider] = {}
-        # 项目优先级：通义默认，P（Pollinations）次级，其他继续兜底
+        self.last_generate_error: Optional[str] = None
+        # 项目优先级：Pollinations 主、Pexels 次、通义万相第三（配 Key 后启用）
         self._provider_priority_order = {
-            "tongyi_wanxiang": 0,
-            "pollinations": 1,
-            "pexels": 2,
+            "pollinations": 0,
+            "pexels": 1,
+            "tongyi_wanxiang": 2,
             "leonardo": 3,
             "stable_diffusion": 4,
         }
     
-    async def _update_tongyi_api_key_if_needed(self, db: AsyncSession, configs: List[Dict[str, Any]]):
-        """如果通义万相的 API Key 为空，尝试从环境变量更新"""
-        try:
-            from ..core.config import settings
-            
-            # 查找通义万相配置
-            tongyi_config = None
-            for config in configs:
-                if config.get("provider_type") == "tongyi_wanxiang":
-                    tongyi_config = config
-                    break
-            
-            if not tongyi_config:
-                return
-            
-            # 检查当前 API Key 是否为空
-            api_config = tongyi_config.get("api_config", {})
-            current_key = api_config.get("api_key", "")
-            
-            if current_key:
-                logger.info("通义万相已配置 API Key，无需更新")
-                return
-            
-            # 从环境变量获取 API Key
-            env_key = getattr(settings, 'TONGYI_WANXIANG_API_KEY', None) or getattr(settings, 'COGVIEW_API_KEY', None)
-            
-            if not env_key:
-                logger.warning("环境变量中没有找到通义万相的 API Key")
-                return
-            
-            # 更新数据库中的配置
-            api_config["api_key"] = env_key
-            
-            result = await db.execute(
-                update(ImageProviderConfig)
-                .where(ImageProviderConfig.id == tongyi_config["id"])
-                .values(api_config=json.dumps(api_config), is_enabled=True)
-            )
+    @classmethod
+    def _public_api_config(cls, value: Any) -> Dict[str, Any]:
+        if isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except (TypeError, ValueError, json.JSONDecodeError):
+                return {}
+        if not isinstance(value, dict):
+            return {}
+        return {
+            str(key): cls._public_api_config(item) if isinstance(item, dict) else [
+                cls._public_api_config(entry) if isinstance(entry, dict) else entry for entry in item
+            ] if isinstance(item, list) else item
+            for key, item in value.items()
+            if not any(marker in str(key).lower() for marker in cls._SECRET_KEY_MARKERS)
+        }
+
+    @classmethod
+    def _runtime_api_config(cls, provider_type: str, persisted_config: Any) -> Dict[str, Any]:
+        runtime_config = cls._public_api_config(persisted_config)
+        key_factory = cls._RUNTIME_KEY_BY_PROVIDER.get(provider_type)
+        api_key = key_factory() if key_factory else None
+        if api_key:
+            runtime_config["api_key"] = api_key
+        if provider_type == "tongyi_wanxiang":
+            from .image_providers import TONGYI_ALLOWED_MODELS, TONGYI_DEFAULT_MODEL, TONGYI_SYNTHESIS_URL
+            runtime_config["base_url"] = TONGYI_SYNTHESIS_URL
+            model = str(runtime_config.get("model") or "").strip()
+            if model not in TONGYI_ALLOWED_MODELS:
+                runtime_config["model"] = TONGYI_DEFAULT_MODEL
+        return runtime_config
+
+    async def invalidate_provider_cache(self, provider_type: str) -> None:
+        """Close cached clients after runtime credentials or metadata change."""
+        stale_keys = [key for key in self._provider_cache if key.startswith(f"{provider_type}_")]
+        for cache_key in stale_keys:
+            provider = self._provider_cache.pop(cache_key, None)
+            if provider is not None:
+                try:
+                    await provider.close()
+                except Exception as error:
+                    logger.warning("关闭图片提供商缓存失败 type=%s error=%s", provider_type, type(error).__name__)
+
+    async def _clear_tongyi_provider_cache(self, db: AsyncSession, configs: List[Dict[str, Any]]):
+        """Never persist environment credentials; discard stale in-memory clients."""
+        del db, configs
+        await self.invalidate_provider_cache("tongyi_wanxiang")
+
+    async def apply_pollinations_pexels_strategy(self, db: AsyncSession) -> Dict[str, Any]:
+        """将运行时策略固定为 Pollinations 主、Pexels 次、通义第三（配 Key 后启用）。"""
+        from ..core.config import settings
+        from .image_providers import TONGYI_DEFAULT_MODEL, TONGYI_SYNTHESIS_URL
+
+        result = await db.execute(select(ImageProviderConfig))
+        configs = list(result.scalars().all())
+        if not configs:
+            return {"updated": 0, "strategy": "pollinations>pexels>tongyi"}
+
+        has_pexels_key = bool(settings.PEXELS_API_KEY)
+        has_tongyi_key = bool(settings.COGVIEW_API_KEY or settings.TONGYI_WANXIANG_API_KEY)
+        updated = 0
+
+        for config in configs:
+            before = (config.is_enabled, config.is_default, config.priority, config.api_config)
+            if config.provider_type == "pollinations":
+                config.is_enabled = True
+                config.is_default = True
+                config.priority = 0
+                config.name = config.name or "Pollinations.ai（主图源）"
+            elif config.provider_type == "pexels":
+                config.is_enabled = bool(has_pexels_key)
+                config.is_default = False
+                config.priority = 1
+            elif config.provider_type == "tongyi_wanxiang":
+                config.is_enabled = bool(has_tongyi_key)
+                config.is_default = False
+                config.priority = 2
+                config.name = "通义万相（阿里）"
+                public_cfg = self._public_api_config(config.api_config)
+                public_cfg["base_url"] = TONGYI_SYNTHESIS_URL
+                if public_cfg.get("model") not in ("wanx2.1-t2i-turbo", "wanx2.1-t2i-plus"):
+                    public_cfg["model"] = TONGYI_DEFAULT_MODEL
+                config.api_config = json.dumps(public_cfg)
+            else:
+                # 其他图源仅保留为手动可启用的兜底
+                if config.is_default:
+                    config.is_default = False
+                config.priority = max(int(config.priority or 10), 10)
+
+            after = (config.is_enabled, config.is_default, config.priority, config.api_config)
+            if after != before:
+                updated += 1
+
+        if updated:
             await db.commit()
-            
-            logger.info(f"已从环境变量更新通义万相的 API Key")
-            
-            # 清除缓存
-            cache_key = f"tongyi_wanxiang_{tongyi_config['id']}"
-            if cache_key in self._provider_cache:
-                del self._provider_cache[cache_key]
-                
-        except Exception as e:
-            logger.warning(f"更新通义万相 API Key 失败: {e}")
-    
+            await self.invalidate_provider_cache("tongyi_wanxiang")
+            await self.invalidate_provider_cache("pollinations")
+            await self.invalidate_provider_cache("pexels")
+            logger.info("已应用图源策略 pollinations>pexels>tongyi，更新 %s 条配置", updated)
+
+        return {
+            "updated": updated,
+            "strategy": "pollinations>pexels>tongyi",
+            "pexels_enabled": has_pexels_key,
+            "tongyi_enabled": has_tongyi_key,
+        }
+
     async def initialize_default_configs(self, db: AsyncSession) -> List[Dict[str, Any]]:
         """
         初始化默认图片提供商配置
         如果没有配置，自动创建推荐的默认配置
         """
-        # 检查是否已有配置
         existing_configs = await self.get_all_configs(db)
+        existing_types = {item.get("provider_type") for item in existing_configs}
         if existing_configs:
             logger.info(f"已有 {len(existing_configs)} 个图片提供商配置")
-            # 检查通义万相是否需要更新 API Key
-            await self._update_tongyi_api_key_if_needed(db, existing_configs)
-            return []
-        
+            await self._clear_tongyi_provider_cache(db, existing_configs)
+
         created_configs = []
         from ..core.config import settings
-        tongyi_api_key = settings.COGVIEW_API_KEY or settings.TONGYI_WANXIANG_API_KEY or ""
-        has_tongyi_key = bool(tongyi_api_key)
+        has_pexels_key = bool(settings.PEXELS_API_KEY)
 
-        # 1. 通义万相（主图源）
-        try:
-            config1 = await self.create_config(
-                db=db,
-                provider_type="tongyi_wanxiang",
-                name="通义万相（阿里）",
-                api_config={
-                    "api_key": tongyi_api_key,
-                    "base_url": "https://dashscope.aliyuncs.com/api/v1/services/aigc/text2image/image-synthesis",
-                    "model": "wanx-v1"
-                },
-                default_params={"width": 900, "height": 500, "style": "<auto>"},
-                is_default=has_tongyi_key,
-                is_enabled=has_tongyi_key,
-                priority=0
-            )
-            created_configs.append({
-                "id": config1.id,
-                "name": config1.name,
-                "type": "tongyi_wanxiang",
-                "note": "已设为主图源" if has_tongyi_key else "已创建，待配置 API Key 后启用"
-            })
-            logger.info(f"创建默认配置: {config1.name}")
-        except Exception as e:
-            logger.warning(f"创建通义万相配置失败: {e}")
+        if "pollinations" not in existing_types:
+            try:
+                config2 = await self.create_config(
+                    db=db,
+                    provider_type="pollinations",
+                    name="Pollinations.ai（主图源）",
+                    api_config={},
+                    default_params={"width": 900, "height": 500, "model": "flux"},
+                    is_default=True,
+                    is_enabled=True,
+                    priority=0
+                )
+                created_configs.append({
+                    "id": config2.id,
+                    "name": config2.name,
+                    "type": "pollinations",
+                    "note": "默认主图源，无需 API Key"
+                })
+                logger.info(f"创建默认配置: {config2.name}")
+            except Exception as e:
+                logger.warning(f"创建Pollinations配置失败: {e}")
 
-        # 2. Pollinations（P 次级回退）
-        try:
-            config2 = await self.create_config(
-                db=db,
-                provider_type="pollinations",
-                name="Pollinations.ai（免费回退）",
-                api_config={},
-                default_params={"width": 900, "height": 500, "model": "flux"},
-                is_default=not has_tongyi_key,
-                is_enabled=True,
-                priority=1
-            )
-            created_configs.append({
-                "id": config2.id,
-                "name": config2.name,
-                "type": "pollinations",
-                "note": "作为通义失败时的自动回退"
-            })
-            logger.info(f"创建默认配置: {config2.name}")
-        except Exception as e:
-            logger.warning(f"创建Pollinations配置失败: {e}")
+        if "pexels" not in existing_types:
+            try:
+                config3 = await self.create_config(
+                    db=db,
+                    provider_type="pexels",
+                    name="Pexels免费图库",
+                    api_config={},
+                    default_params={"width": 900, "height": 500},
+                    is_default=False,
+                    is_enabled=has_pexels_key,
+                    priority=1
+                )
+                created_configs.append({
+                    "id": config3.id,
+                    "name": config3.name,
+                    "type": "pexels",
+                    "note": "次级图源，配置 PEXELS_API_KEY 后启用"
+                })
+                logger.info(f"创建默认配置: {config3.name}")
+            except Exception as e:
+                logger.warning(f"创建Pexels配置失败: {e}")
 
-        # 3. Pexels（补充图库）
-        try:
-            config3 = await self.create_config(
-                db=db,
-                provider_type="pexels",
-                name="Pexels免费图库",
-                api_config={"api_key": ""},
-                default_params={"width": 900, "height": 500},
-                is_default=False,
-                is_enabled=True,
-                priority=2
-            )
-            created_configs.append({
-                "id": config3.id,
-                "name": config3.name,
-                "type": "pexels",
-                "note": "需要配置 API Key 后可用"
-            })
-            logger.info(f"创建默认配置: {config3.name}")
-        except Exception as e:
-            logger.warning(f"创建Pexels配置失败: {e}")
+        if "tongyi_wanxiang" not in existing_types:
+            try:
+                from .image_providers import TONGYI_DEFAULT_MODEL, TONGYI_SYNTHESIS_URL
+                has_tongyi_key = bool(settings.COGVIEW_API_KEY or settings.TONGYI_WANXIANG_API_KEY)
+                config1 = await self.create_config(
+                    db=db,
+                    provider_type="tongyi_wanxiang",
+                    name="通义万相（阿里）",
+                    api_config={
+                        "base_url": TONGYI_SYNTHESIS_URL,
+                        "model": TONGYI_DEFAULT_MODEL,
+                    },
+                    default_params={"width": 900, "height": 500, "style": "professional"},
+                    is_default=False,
+                    is_enabled=has_tongyi_key,
+                    priority=2
+                )
+                created_configs.append({
+                    "id": config1.id,
+                    "name": config1.name,
+                    "type": "tongyi_wanxiang",
+                    "note": "第三图源；配置 DashScope API Key 后启用"
+                })
+                logger.info(f"创建默认配置: {config1.name}")
+            except Exception as e:
+                logger.warning(f"创建通义万相配置失败: {e}")
+
+        # 既有库统一收敛到 Pollinations > Pexels > 通义
+        await self.apply_pollinations_pexels_strategy(db)
         
         if created_configs:
             logger.info(f"成功初始化 {len(created_configs)} 个默认图片提供商配置")
@@ -186,7 +254,9 @@ class ImageProviderManager:
                 "name": c.name,
                 "is_enabled": c.is_enabled,
                 "is_default": c.is_default,
-                "api_config": json.loads(c.api_config) if c.api_config else {},
+                "configured": bool(self._runtime_api_config(c.provider_type, c.api_config).get("api_key"))
+                or c.provider_type == "pollinations",
+                "api_config": self._public_api_config(c.api_config),
                 "default_params": json.loads(c.default_params) if c.default_params else {},
                 "priority": c.priority,
                 "created_at": c.created_at.isoformat() if c.created_at else None,
@@ -211,7 +281,9 @@ class ImageProviderManager:
             "name": config.name,
             "is_enabled": config.is_enabled,
             "is_default": config.is_default,
-            "api_config": json.loads(config.api_config) if config.api_config else {},
+            "configured": bool(self._runtime_api_config(config.provider_type, config.api_config).get("api_key"))
+            or config.provider_type == "pollinations",
+            "api_config": self._public_api_config(config.api_config),
             "default_params": json.loads(config.default_params) if config.default_params else {},
             "priority": config.priority,
             "created_at": config.created_at.isoformat() if config.created_at else None,
@@ -240,7 +312,7 @@ class ImageProviderManager:
         config = ImageProviderConfig(
             provider_type=provider_type,
             name=name,
-            api_config=json.dumps(api_config) if api_config else None,
+            api_config=json.dumps(self._public_api_config(api_config)) if api_config else None,
             default_params=json.dumps(default_params) if default_params else None,
             is_enabled=is_enabled,
             is_default=is_default,
@@ -280,7 +352,7 @@ class ImageProviderManager:
         if "name" in kwargs:
             config.name = kwargs["name"]
         if "api_config" in kwargs:
-            config.api_config = json.dumps(kwargs["api_config"])
+            config.api_config = json.dumps(self._public_api_config(kwargs["api_config"]))
         if "default_params" in kwargs:
             config.default_params = json.dumps(kwargs["default_params"])
         if "is_enabled" in kwargs:
@@ -370,7 +442,7 @@ class ImageProviderManager:
         if cache_key in self._provider_cache:
             return self._provider_cache[cache_key]
         
-        api_config = json.loads(config.api_config) if config.api_config else {}
+        api_config = self._runtime_api_config(config.provider_type, config.api_config)
         provider = create_provider(config.provider_type, api_config)
         
         if provider:
@@ -388,7 +460,7 @@ class ImageProviderManager:
         if not config:
             return {"success": False, "message": "配置不存在"}
         
-        api_config = json.loads(config.api_config) if config.api_config else {}
+        api_config = self._runtime_api_config(config.provider_type, config.api_config)
         provider = create_provider(config.provider_type, api_config)
         
         if not provider:
@@ -422,9 +494,19 @@ class ImageProviderManager:
                 import os
                 if os.path.exists(image_path):
                     os.remove(image_path)
-                return {"success": True, "message": f"配置测试成功（测试尺寸: {test_width}x{test_height}）"}
+                endpoint = ""
+                if config.provider_type == "pexels":
+                    endpoint = "GET https://api.pexels.com/v1/search"
+                elif config.provider_type == "tongyi_wanxiang":
+                    endpoint = "POST https://dashscope.aliyuncs.com/api/v1/services/aigc/text2image/image-synthesis"
+                return {
+                    "success": True,
+                    "message": f"配置测试成功（测试尺寸: {test_width}x{test_height}）",
+                    "endpoint": endpoint or None,
+                }
             else:
-                return {"success": False, "message": "图片生成失败，请检查配置"}
+                reason = getattr(provider, "last_error", None) or "图片生成失败，请检查配置"
+                return {"success": False, "message": reason}
                 
         except Exception as e:
             return {"success": False, "message": f"测试失败: {str(e)}"}
@@ -434,6 +516,7 @@ class ImageProviderManager:
         db: AsyncSession,
         title: str,
         provider_id: Optional[int] = None,
+        provider_type: Optional[str] = None,
         width: int = 900,
         height: int = 500,
         **kwargs
@@ -450,6 +533,8 @@ class ImageProviderManager:
         Returns:
             生成的图片本地路径
         """
+        self.last_generate_error = None
+
         # 获取要尝试的提供商列表
         providers_to_try = []
         
@@ -468,7 +553,11 @@ class ImageProviderManager:
             configs = await self.get_all_configs(db)
             sorted_configs = self._sort_configs_for_generation(configs)
 
-            for config in sorted_configs:
+            preferred_type = (provider_type or "").strip()
+            preferred_configs = [cfg for cfg in sorted_configs if cfg.get("provider_type") == preferred_type] if preferred_type else []
+            fallback_configs = [cfg for cfg in sorted_configs if cfg.get("provider_type") != preferred_type] if preferred_type else sorted_configs
+
+            for config in preferred_configs + fallback_configs:
                 provider = self._get_or_create_provider_by_config(config)
                 if not provider:
                     continue
@@ -478,28 +567,52 @@ class ImageProviderManager:
                 providers_to_try.append((config.get("provider_type", "unknown"), provider))
         
         if not providers_to_try:
-            logger.error("没有可用的图片生成提供商")
+            self.last_generate_error = "没有可用的图片生成提供商，请在设置中启用至少一个图源"
+            logger.error(self.last_generate_error)
             return None
 
         provider_chain = " -> ".join([item[0] for item in providers_to_try])
         logger.info(f"封面图生成候选链路: {provider_chain}")
         
-        # 构建提示词
-        prompt = self._build_cover_prompt(title, kwargs.get("style", "professional"))
-        
+        # 构建提示词：batch/段落配图可传 raw_prompt，避免二次包装成长文导致 Pollinations 404
+        raw_prompt = kwargs.pop("raw_prompt", None)
+        style = kwargs.get("style", "professional")
+        if isinstance(raw_prompt, str) and raw_prompt.strip():
+            prompt = raw_prompt.strip()
+        else:
+            prompt = self._build_cover_prompt(title, style)
+
         # 依次尝试每个提供商
+        failure_reasons: List[str] = []
+        from .image_providers import PollinationsProvider
+
         for i, (provider_name, provider) in enumerate(providers_to_try):
             try:
+                if provider_name == "pollinations" and PollinationsProvider.is_rate_limited():
+                    remaining = PollinationsProvider.rate_limit_remaining()
+                    reason = f"速率限制冷却中（约 {remaining:.0f}s），跳过"
+                    failure_reasons.append(f"{provider_name}: {reason}")
+                    logger.info("跳过 Pollinations：%s", reason)
+                    continue
                 logger.info(f"尝试使用第 {i+1} 个提供商生成封面图: {provider_name}")
                 image_path = await provider.generate(prompt, width=width, height=height, **kwargs)
                 if image_path:
                     logger.info(f"第 {i+1} 个提供商生成成功: {provider_name}")
                     return image_path
+                reason = getattr(provider, "last_error", None) or "未返回图片"
+                failure_reasons.append(f"{provider_name}: {reason}")
+                logger.warning(f"第 {i+1} 个提供商未产出图片 ({provider_name}): {reason}")
             except Exception as e:
+                failure_reasons.append(f"{provider_name}: {type(e).__name__}")
                 logger.warning(f"第 {i+1} 个提供商生成失败 ({provider_name}): {e}")
                 continue
         
-        logger.error("所有图片提供商都失败")
+        detail = " | ".join(failure_reasons) if failure_reasons else "无可用提供商"
+        tried_types = {name for name, _ in providers_to_try}
+        if "429" in detail and "pexels" not in tried_types:
+            detail = f"{detail}；次级图源 Pexels 未启用（需在设置或环境变量配置 PEXELS_API_KEY）"
+        self.last_generate_error = detail
+        logger.error("所有图片提供商都失败: %s", detail)
         return None
 
     def _sort_configs_for_generation(self, configs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -550,7 +663,7 @@ class ImageProviderManager:
         if cache_key in self._provider_cache:
             return self._provider_cache[cache_key]
         
-        api_config = config.get("api_config", {})
+        api_config = self._runtime_api_config(config.get("provider_type", ""), config.get("api_config", {}))
         provider = create_provider(config.get("provider_type"), api_config)
         
         if provider:

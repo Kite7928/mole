@@ -68,7 +68,7 @@ async def test_upload_image_with_retry_raise_after_exhausted(monkeypatch):
     upload_mock = AsyncMock(side_effect=ValueError("always fail"))
     monkeypatch.setattr(wechat_api.wechat_service, "upload_article_image", upload_mock)
 
-    with pytest.raises(ValueError, match="上传重试失败"):
+    with pytest.raises(ValueError, match="wechat_operation_failed"):
         await wechat_api._upload_image_with_retry(
             access_token="token",
             file_path="fake.jpg",
