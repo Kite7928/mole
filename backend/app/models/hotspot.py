@@ -3,7 +3,7 @@
 支持热度历史追踪、趋势分析、多维度筛选
 """
 
-from sqlalchemy import Column, Integer, String, Text, DateTime, Float, JSON, Boolean, Index
+from sqlalchemy import Column, Integer, String, Text, DateTime, Float, JSON, Boolean, Index, UniqueConstraint, UniqueConstraint
 from datetime import datetime
 from ..core.database import Base
 import json
@@ -21,7 +21,8 @@ class Hotspot(Base):
     source = Column(String(50), nullable=False, index=True, comment="来源（weibo/zhihu/bilibili等）")
     category = Column(String(100), nullable=True, index=True, comment="分类")
     tags = Column(Text, nullable=True, comment="标签（逗号分隔）")
-    heat = Column(Integer, default=0, index=True, comment="热度值")
+    heat = Column(Integer, default=0, index=True, comment="热度值（各源原始量纲，不可跨源比较）")
+    heat_score = Column(Float, default=0.0, index=True, comment="跨源可比热度分（0-100，按各源排名组内归一）")
     heat_trend = Column(Float, default=0.0, comment="热度趋势（百分比变化）")
     
     # 内容摘要和关键词
@@ -46,10 +47,11 @@ class Hotspot(Base):
     created_at = Column(DateTime, default=datetime.utcnow, index=True, comment="创建时间")
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, comment="更新时间")
 
-    # 复合索引
+    # 复合索引 + (source, title) 唯一约束(支撑抓取落库时的幂等 upsert)
     __table_args__ = (
         Index('ix_hotspots_source_created', 'source', 'created_at'),
         Index('ix_hotspots_category_heat', 'category', 'heat'),
+        UniqueConstraint('source', 'title', name='uq_hotspots_source_title'),
     )
 
     def to_dict(self, include_history: bool = False):
@@ -64,6 +66,7 @@ class Hotspot(Base):
             "tags": self.get_tags_list(),
             "heat": self.heat,
             "heat_trend": self.heat_trend,
+            "heat_score": self.heat_score,
             "summary": self.summary,
             "keywords": self.get_keywords_list(),
             "view_count": self.view_count,

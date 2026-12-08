@@ -122,7 +122,10 @@ async def get_hotspots(
             items = [from_hotspot_row(r) for r in rows]
             return serialize_canonical_list(items, limit=limit, source="db")
 
-        # 兜底:库中无数据时实时抓取一次(不落库,仅本次返回)
+        # 兜底:库中无数据时回退到(缓存优先的)抓取。
+        # 全源分支走缓存读路径:库空时优先返回 worker 近期写入的进程内快照,
+        # 避免每个读请求都重复触发全源外网抓取(单次最长 45s);单源分支源少、
+        # 抓取一次很快,保留实时抓取。
         logger.info("热点库为空，回退到实时抓取")
         live_sources = None
         if source_filter:
@@ -131,8 +134,9 @@ async def get_hotspots(
             except ValueError:
                 # 未知源：返回空列表而非抓全源再滤空
                 return serialize_canonical_list([], limit=limit, source="live")
-
-        hotspots = await hotspot_service.fetch_all_hotspots(live_sources, count=limit)
+            hotspots = await hotspot_service.fetch_all_hotspots(live_sources, count=limit)
+        else:
+            hotspots = await hotspot_service.fetch_all_hotspots_cached(None, count=limit)
 
         all_hotspots = []
         for src, items in hotspots.items():
@@ -591,7 +595,9 @@ async def get_hotspot_stats(
         category_result = await db.execute(category_query)
         category_distribution = {row[0]: row[1] for row in category_result.all()}
         
-        # 热度范围分布
+        # 热度范围分布:改用 SQL 条件聚合一次算清,避免把全表 heat 拉进内存做 O(n) 遍历。
+        # 原先 `select(Hotspot.heat)` 全量加载后逐条 if-elif 归桶(内存 O(n)),
+        # 现用 CASE 桶计数下推到数据库,内存 O(1) 固定五桶,网络只回 5 行。
         heat_ranges = {
             "<10万": 0,
             "10-50万": 0,
@@ -599,22 +605,24 @@ async def get_hotspot_stats(
             "100-500万": 0,
             ">500万": 0
         }
-        
-        all_hotspots_query = select(Hotspot.heat)
-        all_hotspots_result = await db.execute(all_hotspots_query)
-        heats = [h[0] for h in all_hotspots_result.all()]
-        
-        for heat in heats:
-            if heat < 100000:
-                heat_ranges["<10万"] += 1
-            elif heat < 500000:
-                heat_ranges["10-50万"] += 1
-            elif heat < 1000000:
-                heat_ranges["50-100万"] += 1
-            elif heat < 5000000:
-                heat_ranges["100-500万"] += 1
-            else:
-                heat_ranges[">500万"] += 1
+
+        from sqlalchemy import case
+        bucketed = (
+            select(
+                case(
+                    (Hotspot.heat < 100000, "<10万"),
+                    (Hotspot.heat < 500000, "10-50万"),
+                    (Hotspot.heat < 1000000, "50-100万"),
+                    (Hotspot.heat < 5000000, "100-500万"),
+                    else_=">500万",
+                ).label("bucket"),
+                func.count().label("cnt"),
+            )
+            .group_by("bucket")
+        )
+        bucket_result = await db.execute(bucketed)
+        for label, cnt in bucket_result.all():
+            heat_ranges[label] = cnt
         
         return {
             "success": True,
