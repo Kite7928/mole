@@ -74,10 +74,20 @@ Thumbs.db
 *.backup
 *.bak
 nul
+temp/
+**/tmp/
+
+# Local runtime / verify outputs
+*.stderr.log
+*.stdout.log
+**/.next-auth-dev*.log
+backend/app.db.pre-*.bak
 
 # Local archives and generated assets
 archive/
 backend/uploads/
+uploads/
+frontend/tsconfig.tsbuildinfo
 
 # Docker
 .dockerignore
