@@ -1,101 +1,162 @@
 # 启星（Qixing）
 
-面向单管理员的微信公众号内容生产工作台。保留手工主题/正文/链接、RSS/RSSHub 订阅和可信来源白名单；自动化仅可创建**微信公众号草稿**，不会自动正式发布。
+面向单管理员的微信公众号内容生产工作台。热点发现 → 选题 → AI 成稿 → GZH 主题排版 → 微信公众号草稿，全流程在本地浏览器完成。
+
+自动化只创建**微信公众号草稿**，不会自动正式发布。
 
 **品牌标语**：从热点到草稿，一颗星的距离。
 
-## 5 分钟启动
+## 技术栈
 
-默认形态是纯本地单进程：SQLite + 进程内定时抓取，**不需要 Docker、Redis 或 ARQ Worker**。
+- 后端：FastAPI + SQLAlchemy 2（异步）+ Alembic，默认 SQLite，可选 PostgreSQL
+- 前端：Next.js 14（App Router）+ TypeScript + Tailwind CSS
+- 队列：ARQ + Redis（可选）；Redis 不可用时自动降级为进程内定时抓取
+- AI：OpenAI 兼容协议 / DeepSeek / Claude / Gemini / 智谱 / 通义等
 
-1. 复制环境变量：`.env.example` → `.env`（示例默认 `DEBUG=true` 供本地使用；生产必须改为 `DEBUG=false`、`ADMIN_SESSION_SECURE=true`，并设置管理员密码与 session 密钥）。
-2. 安装依赖：
+## 环境要求
+
+- Python 3.10+
+- Node.js 20+
+- 无需 Docker、Redis 或 PostgreSQL 即可运行本地单进程形态
+
+## 管理员秘密
+
+`ADMIN_INITIAL_PASSWORD` 与 `ADMIN_SESSION_SECRET` 不写入 `.env`、仓库文件或命令行参数。直接运行 `start-simple.bat` 时：
+
+- 未设置 `ADMIN_USERNAME` 时默认使用 `admin`。
+- 未设置 `ADMIN_INITIAL_PASSWORD` 时，脚本在同一控制台用 PowerShell 隐藏输入提示，密码只注入本次启动进程及其子进程，不落盘。
+- 未设置 `ADMIN_SESSION_SECRET` 时自动生成随机值，只存在于本次进程环境。
+
+也可以预先在启动终端设置环境变量，脚本会直接使用：
 
 ```powershell
-Set-Location backend
-python -m pip install -r requirements.txt
-
-Set-Location ..\frontend
-npm install
+$env:ADMIN_USERNAME = "admin"
+$secure = Read-Host -AsSecureString "管理员初始密码"
+$env:ADMIN_INITIAL_PASSWORD = [Net.NetworkCredential]::new('', $secure).Password
+$env:ADMIN_SESSION_SECRET = [guid]::NewGuid().ToString('N') + [guid]::NewGuid().ToString('N')
 ```
 
-3. 迁移并启动后端 + 前端：
+需要长期免提示时，可用 Windows Credential Manager（pwsh 7 + `TUN.CredentialManager` 3.0.2）保存密码，并在启动前读入 `ADMIN_INITIAL_PASSWORD` 进程环境变量；也可使用用户级环境变量。AI、微信、图片密钥同样只放进程环境变量或应用内的运行时加密配置，不写入仓库文件。
+
+## 快速启动
+
+### Windows 一键启动
+
+双击 `start-simple.bat`，或在 PowerShell / cmd 中执行：
 
 ```powershell
-Set-Location backend
-python -m alembic -c alembic.ini upgrade head
-python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+.\start-simple.bat
+```
 
-# 另开终端
+未预先设置管理员环境变量时，启动脚本会先提示输入管理员初始密码；后续运行未预设时也会提示，请输入同一密码。会话密钥缺少时自动生成。当前不是交互式控制台（stdin 被重定向或无输入）且缺少密码时，脚本会明确报错并以非零退出码结束，不会挂起或猜测密码。
+
+首次运行会依次完成：
+
+1. 如缺少管理员环境变量，隐藏输入管理员密码并自动生成会话密钥。
+2. 从 `.env.example` 生成仅含非秘密配置的 `.env`（已存在则保留）。
+3. 创建应用专用 `.venv`，并用其中的解释器安装 `backend/requirements.txt`。
+4. 前端缺少依赖时执行 `npm ci`。
+5. 用 `.venv` 的解释器执行 Alembic 迁移。
+6. 启动后端与前端；两个服务窗口会保持打开（运行输出写入 `logs/launcher/`），关闭窗口即停止对应服务。启动器轮询 `/api/health/` 与 `/login` 确认就绪。
+
+前端首次启动需要编译页面，通常 20-60 秒；启动器会逐次显示等待进度，服务窗口暂时没有新输出不是卡死。启动完成后按任意键关闭启动窗口，服务继续在各自窗口中运行。
+
+后续运行复用已有 `.venv`（每次启动用 pip 校验并补齐依赖）与 `frontend/node_modules`。任一步失败都会打印原因并以非零退出码结束；8000 或 3000 端口被占用时会明确报错退出，不会结束其他进程。
+
+> 管理员密码只在本次进程环境中使用，不写入脚本、`.env` 或日志。
+
+### 手动启动
+
+```powershell
+# 1. 非秘密配置（已存在则保留）
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+
+# 2. 管理员秘密只放在当前进程环境（手动启动不会提示，需先设置，见上方“管理员秘密”）
+
+# 3. 应用专用 venv
+py -3 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt
+
+# 4. 迁移并启动后端
+Set-Location backend
+..\.venv\Scripts\python.exe -m alembic -c alembic.ini upgrade head
+..\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+
+# 5. 前端（另开终端）
 Set-Location frontend
+npm ci
 npm run dev
 ```
 
-4. Windows 可直接双击根目录 `start-simple.bat`，脚本会完成迁移并启动前后端。
-5. 打开 `http://127.0.0.1:3000/login`（若开了系统代理，优先用 127.0.0.1 而不是 localhost），使用管理员账号登录。
+打开 `http://127.0.0.1:3000/login`，使用管理员账号与刚才输入的密码登录。若系统开了代理，优先使用 `127.0.0.1` 而不是 `localhost`。
 
-可选：需要 Redis 队列或多人部署时，再启动 `docker compose up -d redis` 与 `python -m arq app.worker.WorkerSettings`。Redis 不可用时后端会自动降级为进程内定时抓取，不影响页面使用。
+后端接口文档：`http://127.0.0.1:8000/docs`；健康检查：`GET /api/health/`。
 
-浏览器通过同源 `/backend-api/` 调用后端；会话 Cookie 为 `HttpOnly`，生产必须 `Secure; SameSite=Lax`。
+## 配置
 
-## 主用户旅程（产品路径）
+非秘密配置通过 `.env` 或环境变量注入，示例见 `.env.example`。
 
-1. **热点发现**：RSS / RSSHub / 可信来源汇聚热点。
-2. **选题与工作台**：筛选、沉淀选题，进入写作工作台。
-3. **成稿与增强**：AI 辅助起草/润色，控制敏感与结构。
-4. **主题与配图**：应用 GZH 主题规范，生成配图/预览。
-5. **草稿同步**：仅创建微信公众号**草稿**，不自动正式群发。
+- `DATABASE_URL`：默认 `sqlite+aiosqlite:///./backend/app.db`，相对路径按仓库根目录解析；生产可切换 PostgreSQL。
+- `ADMIN_USERNAME`：管理员账号名，未设置时启动脚本默认 `admin`，也可放 `.env`；密码与会话密钥只存在进程环境变量。
+- `DEBUG` / `ADMIN_SESSION_SECURE`：本地默认 `true` / `false`；生产必须 `false` / `true`。
+- `REDIS_URL`：可选，仅用于 ARQ 任务队列；连接失败不会阻断启动。
+- `OPENAI_*` / `DEEPSEEK_*` / `CLAUDE_*` / `GEMINI_*` 等：AI 提供商密钥，只放进程环境变量或设置页的运行时加密配置。
+- `WECHAT_APP_ID` / `WECHAT_APP_SECRET`：仅用于创建微信公众号草稿。
+- `HOTSPOT_EXTERNAL_PROXY`：仅 Reddit / Bluesky / X 等外网源使用，国内源直连；支持 `http://`、`https://`、`socks5://` 与 `socks5h://`（socks5h 自动规范化为 socks5），代理未启动只影响外网抓取，不阻断本地启动。
 
-相关规格：
+不要提交 `.env`；`.env`、`.venv`、`logs/`、`uploads/` 均已被 `.gitignore` 排除。
 
-- [热点 80/20 体验设计](docs/superpowers/specs/2026-07-20-hotspots-80-20-experience-design.md)
-- [经典筛选与日常工作台](docs/superpowers/specs/2026-07-23-classic-filter-daily-workbench.md)
-- [文档索引](docs/README.md)
-
-## 目录地图
-
-| 路径 | 作用 |
-|---|---|
-| `backend/` | FastAPI 服务、模型、迁移、测试 |
-| `frontend/` | Next.js 工作台 UI |
-| `docs/` | 产品规格、架构说明、归档计划 |
-| `docs/archive/plans/` | 历史实施计划归档（单一事实源） |
-| `ops/` | Nginx / 日志栈等运维配方 |
-| `plans/` | 仅保留入口说明，正文见 archive |
-| `temp/` | 本地临时脚本（应被 gitignore，勿提交） |
-| `logs/` / `uploads/` | 运行时产物（应被忽略） |
-| `.workflow/` | Maestro session / specs / knowhow |
-| `.trellis/` | Trellis 工作流资产 |
-| `docker-compose.yml` | 可选依赖编排（Redis / Postgres / RSSHub） |
-| `start-simple.bat` | Windows 本地一键启动（无需 Docker） |
-
-## 生产部署
-
-- 前端对外暴露 HTTPS 443；后端只监听 loopback 或私有网络，不直接对公网暴露 8000。
-- 使用 [Nginx 示例](ops/nginx/gzh.conf.example) 将 `/backend-api/` 反代到后端，并传递 `Host`、`X-Forwarded-For`、`X-Forwarded-Proto`。
-- 不要用 Nginx Basic Auth 替代应用管理员登录。
-- 微信 / AI / 图片密钥只放部署环境变量；设置页只展示状态，不回显密钥。
-
-## 验证命令
+## 数据库迁移
 
 ```powershell
 Set-Location backend
-python -m pytest tests/test_application_bootstrap.py tests/test_auth_api.py tests/test_secret_boundaries.py -q
-python -m alembic -c alembic.ini current
+..\.venv\Scripts\python.exe -m alembic -c alembic.ini upgrade head   # 新库建表 / 升级到最新
+..\.venv\Scripts\python.exe -m alembic -c alembic.ini current
+```
 
+迁移脚本位于 `backend/alembic/versions/`，共 12 个版本，覆盖旧库基线、管理员认证、可信来源流水线、运行时凭据、GZH 主题、敏感词词库等结构。
+
+## 测试与构建
+
+```powershell
+# 后端全量回归
+Set-Location backend
+..\.venv\Scripts\python.exe -m pytest tests -q
+
+# 前端类型检查、单测、生产构建
 Set-Location ..\frontend
+npm ci
 npm run type-check
+npm test          # 单测为 .mts，依赖 Node 内置 TypeScript 执行，需要 Node 24
 npm run build
 ```
 
-## 仓库卫生（产品约束）
+前端本地运行、`npm ci`、`type-check` 与 `build` 支持 Node.js 20+；单测脚本使用 `.mts` 与 Node 内置 TypeScript 执行，需要 Node.js 24（Node 20 不支持 `--test` 的 glob 展开，也无法直接执行 `.mts`）。
 
-- 不要提交 `*.log`、`*.bak`、`*.db`、`temp/`、`tsbuildinfo`、本地验证 stdout/stderr。
-- 历史计划写入 `docs/archive/plans/`，并更新 [docs/README.md](docs/README.md)。
-- 根目录无 Node 工作区时，不要保留无意义的根 `package-lock.json`。
+本机已分别验收：Node.js 20.19.5 下 `npm ci`、`npm run type-check`、`npm run build` 全部通过；Node.js 24.13.1 下 `npm test` 42 项全部通过。
 
-## 文档
+## 目录
 
-- [文档索引](docs/README.md)
-- [历史计划归档](docs/archive/plans/INDEX.md)
-- [GZH 主题包](docs/architecture/gzh-theme-pack.md)
+| 路径 | 作用 |
+|---|---|
+| `backend/app` | FastAPI 应用、模型、服务与 API |
+| `backend/alembic` | 数据库迁移 |
+| `backend/tests` | 后端回归测试 |
+| `frontend/app` | Next.js 页面 |
+| `frontend/components` | 工作台组件 |
+| `frontend/lib` | API 客户端与前端工具 |
+| `.venv/` | 本地 Python 解释器与依赖（不提交） |
+| `logs/launcher/` | 一键启动脚本的运行日志（不提交） |
+| `start-simple.bat` | Windows 本地一键启动 |
+| `docker-compose.yml` | 可选依赖（PostgreSQL / Redis / RSSHub） |
+
+## 外部集成边界
+
+AI 生成、微信草稿同步、图片生成、RSSHub 抓取需要各自的账号、网络或密钥。未配置时，本地工作台、登录、文章管理、迁移与静态页面仍可运行；相关生成/同步接口会返回明确的配置或连接错误，不会伪造成功。
+
+## 部署要点
+
+- 前端对外提供 HTTPS；后端只监听 loopback 或私有网络，不直接暴露 8000。
+- 使用 Nginx 将 `/backend-api/` 反代到后端，并传递 `Host`、`X-Forwarded-For`、`X-Forwarded-Proto`。
+- 生产设置 `DEBUG=false`、`ADMIN_SESSION_SECURE=true`，并通过进程环境变量或凭据管理器提供强密码与随机 Session 密钥。
+- 多 worker / 多人部署时使用 PostgreSQL + Redis + ARQ Worker；单人本地保持默认单进程即可。

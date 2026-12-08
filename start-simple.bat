@@ -1,73 +1,240 @@
 @echo off
-chcp 65001 >nul
-setlocal EnableExtensions
+rem ±¾ÎÄ¼þ±ØÐëÒÔÏµÍ³ ANSI£¨¼òÌåÖÐÎÄÎª GBK/CP936£©±£´æ£ºcmd ½âÎö UTF-8 ÖÐÎÄÅú´¦Àí»á³öÏÖÐÐ´íÎ»¡£
+chcp 936 >nul
+setlocal EnableExtensions EnableDelayedExpansion
 cd /d "%~dp0"
 
+set "APP_ROOT=%~dp0"
+set "VENV_DIR=%APP_ROOT%.venv"
+set "VENV_PY=%VENV_DIR%\Scripts\python.exe"
+set "LOG_DIR=%APP_ROOT%logs\launcher"
+set "BACKEND_PORT=8000"
+set "FRONTEND_PORT=3000"
+
+if not defined ADMIN_INITIAL_PASSWORD goto :bootstrap_admin
+if not defined ADMIN_SESSION_SECRET goto :bootstrap_admin
+goto :admin_ready
+
+:bootstrap_admin
+set "GZH_LAUNCHER_PATH=%~f0"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); $needPw=[string]::IsNullOrWhiteSpace($env:ADMIN_INITIAL_PASSWORD); if ($needPw -and [Console]::IsInputRedirected) { Write-Host '[Ê§°Ü] ·Ç½»»¥»·¾³È±ÉÙ ADMIN_INITIAL_PASSWORD£¬ÎÞ·¨ÌáÊ¾ÊäÈë¡£ÇëÔ¤ÏÈÉèÖÃ¸Ã»·¾³±äÁ¿ºóÖØÊÔ¡£'; exit 2 }; if ($needPw) { $sec=Read-Host -AsSecureString -Prompt '¹ÜÀíÔ±³õÊ¼ÃÜÂë'; $pw=[Net.NetworkCredential]::new('', $sec).Password; if ([string]::IsNullOrWhiteSpace($pw)) { Write-Host '[Ê§°Ü] ¹ÜÀíÔ±³õÊ¼ÃÜÂë²»ÄÜÎª¿Õ¡£'; exit 1 }; $env:ADMIN_INITIAL_PASSWORD=$pw }; if ([string]::IsNullOrWhiteSpace($env:ADMIN_SESSION_SECRET)) { $env:ADMIN_SESSION_SECRET=[guid]::NewGuid().ToString('N') + [guid]::NewGuid().ToString('N'); Write-Host '[³õÊ¼»¯] ÒÑ×Ô¶¯Éú³É¹ÜÀíÔ±»á»°ÃÜÔ¿£¨½ö±¾´Î½ø³Ì»·¾³£©¡£' }; $q=[char]34; & cmd.exe /c ($q+$q+$env:GZH_LAUNCHER_PATH+$q+$q); if ($LASTEXITCODE -ne 0) { exit 3 }; exit 0"
+set "BOOTSTRAP_RC=%errorlevel%"
+set "GZH_LAUNCHER_PATH="
+if "%BOOTSTRAP_RC%"=="3" exit /b 1
+if "%BOOTSTRAP_RC%"=="2" (
+    echo [Ê§°Ü] ·Ç½»»¥»·¾³ÎÞ·¨ÌáÊ¾¹ÜÀíÔ±³õÊ¼ÃÜÂë£¬·þÎñÎ´Æô¶¯¡£
+    exit /b 1
+)
+if not "%BOOTSTRAP_RC%"=="0" (
+    call :fail "¹ÜÀíÔ±³õÊ¼»¯Î´Íê³É£¬·þÎñÎ´Æô¶¯"
+    exit /b 1
+)
+exit /b 0
+
+:admin_ready
+set "GZH_LAUNCHER_PATH="
+if not defined ADMIN_USERNAME set "ADMIN_USERNAME=admin"
+
 echo ==========================================
-echo    å¯æ˜Ÿ - æœ¬åœ°ä¸€é”®å¯åŠ¨ï¼ˆSQLiteï¼Œæ— éœ€ Dockerï¼‰
+echo    ÆôÐÇ - ±¾µØÆô¶¯£¨SQLite£¬ÎÞÐè Docker£©
 echo ==========================================
 echo.
 
-if not exist "backend\app\main.py" (
-    echo [å¤±è´¥] æœªæ‰¾åˆ° backend\app\main.py
-    pause
+if not exist "%APP_ROOT%backend\app\main.py" (
+    call :fail "Î´ÕÒµ½ backend\app\main.py"
     exit /b 1
 )
-if not exist "frontend\package.json" (
-    echo [å¤±è´¥] æœªæ‰¾åˆ° frontend\package.json
-    pause
+if not exist "%APP_ROOT%frontend\package.json" (
+    call :fail "Î´ÕÒµ½ frontend\package.json"
     exit /b 1
 )
-if not exist ".env" (
-    echo [æç¤º] æœªæ‰¾åˆ° .envï¼Œè¯·å…ˆå¤åˆ¶ .env.example ä¸º .env å¹¶å¡«å†™ç®¡ç†å‘˜ä¿¡æ¯
-    pause
+if not exist "%APP_ROOT%.env.example" (
+    call :fail "Î´ÕÒµ½ .env.example"
     exit /b 1
 )
 
-rem ä¼˜å…ˆä½¿ç”¨ PATH ä¸­çš„ pythonï¼Œç¼ºå¤±æ—¶å›žé€€åˆ° Windows å¯åŠ¨å™¨ py
-set "PYTHON=python"
-%PYTHON% --version >nul 2>&1
-if errorlevel 1 set "PYTHON=py"
-%PYTHON% --version >nul 2>&1
-if errorlevel 1 (
-    echo [å¤±è´¥] æœªæ‰¾åˆ° Pythonï¼Œè¯·å…ˆå®‰è£…å¹¶åŠ å…¥ PATH
-    pause
+if not exist "%APP_ROOT%.env" (
+    echo [³õÊ¼»¯] Î´ÕÒµ½ .env£¬´Ó .env.example Éú³É£¨½ö·ÇÃØÃÜÅäÖÃ£©...
+    copy /y "%APP_ROOT%.env.example" "%APP_ROOT%.env" >nul
+    if errorlevel 1 (
+        call :fail "Éú³É .env Ê§°Ü"
+        exit /b 1
+    )
+)
+
+set "PY_LAUNCHER="
+py -3 -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>&1
+if not errorlevel 1 set "PY_LAUNCHER=py -3"
+if not defined PY_LAUNCHER (
+    python -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>&1
+    if not errorlevel 1 set "PY_LAUNCHER=python"
+)
+if not defined PY_LAUNCHER (
+    call :fail "Î´ÕÒµ½ Python 3.10+£¬Çë°²×°²¢¼ÓÈë PATH"
     exit /b 1
 )
 
 node --version >nul 2>&1
 if errorlevel 1 (
-    echo [å¤±è´¥] æœªæ‰¾åˆ° Node.js
-    pause
+    call :fail "Î´ÕÒµ½ Node.js£¬Çë°²×° Node.js 20+ ²¢¼ÓÈë PATH"
+    exit /b 1
+)
+call npm --version >nul 2>&1
+if errorlevel 1 (
+    call :fail "Î´ÕÒµ½ npm£¬ÇëÈ·ÈÏ Node.js °²×°ÍêÕû"
+    exit /b 1
+)
+set "NODE_MAJOR="
+for /f "tokens=1 delims=v." %%a in ('node --version 2^>nul') do set "NODE_MAJOR=%%a"
+if not defined NODE_MAJOR (
+    call :fail "ÎÞ·¨¶ÁÈ¡ Node.js °æ±¾"
+    exit /b 1
+)
+if %NODE_MAJOR% LSS 20 (
+    call :fail "Node.js °æ±¾¹ýµÍ£¨µ±Ç° v%NODE_MAJOR%£©£¬ÐèÒª Node.js 20+"
     exit /b 1
 )
 
-echo [1/3] æ£€æŸ¥ Python ä¸Ž Node...
-%PYTHON% --version
-node --version
-echo.
-
-echo [2/3] é‡Šæ”¾ 8000 / 3000 ç«¯å£å ç”¨...
-for /f "tokens=5" %%a in ('netstat -ano 2^>nul ^| findstr ":8000" ^| findstr "LISTENING"') do (
-    taskkill /F /PID %%a >nul 2>&1
+where curl.exe >nul 2>&1
+if errorlevel 1 (
+    call :fail "Î´ÕÒµ½ curl.exe£¬ÎÞ·¨ÑéÖ¤·þÎñÊÇ·ñ¾ÍÐ÷"
+    exit /b 1
 )
-for /f "tokens=5" %%a in ('netstat -ano 2^>nul ^| findstr ":3000" ^| findstr "LISTENING"') do (
-    taskkill /F /PID %%a >nul 2>&1
+
+if not exist "%VENV_PY%" (
+    echo [1/5] ´´½¨Ó¦ÓÃ×¨ÓÃ venv£º%VENV_DIR%
+    %PY_LAUNCHER% -m venv "%VENV_DIR%"
+    if errorlevel 1 (
+        call :fail "´´½¨ venv Ê§°Ü£¨%VENV_DIR%£©"
+        exit /b 1
+    )
+) else (
+    echo [1/5] ¸´ÓÃÓ¦ÓÃ×¨ÓÃ venv£º%VENV_DIR%
 )
-echo.
 
-echo [3/3] å¯åŠ¨åŽç«¯ä¸Žå‰ç«¯...
-echo [åŽç«¯] å…ˆæ‰§è¡Œæ•°æ®åº“è¿ç§»ï¼Œå†å¯åŠ¨ 8000 ç«¯å£
-start "å¯æ˜Ÿ-åŽç«¯-8000" /D "%~dp0backend" cmd /k "%PYTHON% -m alembic -c alembic.ini upgrade head && %PYTHON% -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload || (echo [å¤±è´¥] åŽç«¯å¯åŠ¨å¤±è´¥ & pause)"
-echo [å‰ç«¯] å¯åŠ¨ 3000 ç«¯å£
-start "å¯æ˜Ÿ-å‰ç«¯-3000" /D "%~dp0frontend" cmd /k "npm run dev || (echo [å¤±è´¥] å‰ç«¯å¯åŠ¨å¤±è´¥ & pause)"
-echo.
+echo [2/5] °²×°/Ð£Ñé venv ºó¶ËÒÀÀµ...
+"%VENV_PY%" -m pip install -r "%APP_ROOT%backend\requirements.txt"
+if errorlevel 1 (
+    call :fail "ºó¶ËÒÀÀµ°²×°Ê§°Ü£¬Çë¼ì²éÍøÂç»ò requirements.txt"
+    exit /b 1
+)
 
-echo å·²åœ¨æ–°çª—å£å¯åŠ¨åŽç«¯ä¸Žå‰ç«¯ã€‚
-echo   å‰ç«¯é¡µé¢ï¼šhttp://127.0.0.1:3000/login
-echo   æŽ¥å£æ–‡æ¡£ï¼šhttp://127.0.0.1:8000/docs
+if not exist "%APP_ROOT%frontend\node_modules\.bin\next.cmd" (
+    echo [3/5] °²×°Ç°¶ËÒÀÀµ£¨npm ci£©...
+    pushd "%APP_ROOT%frontend"
+    call npm ci
+    if errorlevel 1 (
+        popd
+        call :fail "Ç°¶ËÒÀÀµ°²×°Ê§°Ü£¨npm ci£©£¬Çë¼ì²éÍøÂç»ò package-lock.json"
+        exit /b 1
+    )
+    popd
+) else (
+    echo [3/5] Ç°¶ËÒÀÀµÒÑ¾ÍÐ÷
+)
+
+call :port_busy %BACKEND_PORT%
+if not errorlevel 1 (
+    call :fail "¶Ë¿Ú %BACKEND_PORT% ÒÑ±»Õ¼ÓÃ¡£ÇëÏÈÍ£Ö¹Õ¼ÓÃ¸Ã¶Ë¿ÚµÄÓ¦ÓÃ£»±¾½Å±¾²»»á½áÊøÆäËû½ø³Ì¡£"
+    exit /b 1
+)
+call :port_busy %FRONTEND_PORT%
+if not errorlevel 1 (
+    call :fail "¶Ë¿Ú %FRONTEND_PORT% ÒÑ±»Õ¼ÓÃ¡£ÇëÏÈÍ£Ö¹Õ¼ÓÃ¸Ã¶Ë¿ÚµÄÓ¦ÓÃ£»±¾½Å±¾²»»á½áÊøÆäËû½ø³Ì¡£"
+    exit /b 1
+)
+
+echo [4/5] Ö´ÐÐÊý¾Ý¿âÇ¨ÒÆ...
+pushd "%APP_ROOT%backend"
+"%VENV_PY%" -m alembic -c alembic.ini upgrade head
+if errorlevel 1 (
+    popd
+    call :fail "Êý¾Ý¿âÇ¨ÒÆÊ§°Ü£¬Çë²é¿´ÉÏ·½ alembic ´íÎó"
+    exit /b 1
+)
+popd
+
+if not exist "%LOG_DIR%" mkdir "%LOG_DIR%"
+if errorlevel 1 (
+    call :fail "ÎÞ·¨´´½¨ÈÕÖ¾Ä¿Â¼£º%LOG_DIR%"
+    exit /b 1
+)
+
+echo [5/5] Æô¶¯ºó¶ËÓëÇ°¶Ë...
+echo ½«´ò¿ªºó¶ËÓëÇ°¶ËÁ½¸ö·þÎñ´°¿Ú£¬Çë±£³ÖËüÃÇ´ò¿ª£»¹Ø±Õ´°¿Ú¼´Í£Ö¹¶ÔÓ¦·þÎñ¡£
+echo Ç°¶ËÊ×´ÎÆô¶¯ÐèÒª±àÒëÒ³Ãæ£¬Í¨³£ 20-60 Ãë£¬´°¿ÚÔÝÊ±Ã»ÓÐÐÂÊä³ö²»ÊÇ¿¨ËÀ¡£
+start "ÆôÐÇ-ºó¶Ë-%BACKEND_PORT%" /D "%APP_ROOT%backend" cmd /c ""%VENV_PY%" -m uvicorn app.main:app --host 127.0.0.1 --port %BACKEND_PORT% > "%LOG_DIR%\backend.log" 2>&1"
+if errorlevel 1 (
+    call :fail "ÎÞ·¨´ò¿ªºó¶ËÆô¶¯´°¿Ú"
+    exit /b 1
+)
+
+echo µÈ´ýºó¶Ë½¡¿µ¼ì²é£¨×î¶à 60 ´Î³¢ÊÔ£¬Ã¿´ÎÔ¼ 3 Ãë£©...
+call :wait_http "http://127.0.0.1:%BACKEND_PORT%/api/health/" 60
+if errorlevel 1 (
+    call :fail "ºó¶Ë 60 ´Î³¢ÊÔÄÚÎ´¾ÍÐ÷£¬²é¿´ÈÕÖ¾£º%LOG_DIR%\backend.log"
+    exit /b 1
+)
+
+start "ÆôÐÇ-Ç°¶Ë-%FRONTEND_PORT%" /D "%APP_ROOT%frontend" cmd /c "npm run dev > "%LOG_DIR%\frontend.log" 2>&1"
+if errorlevel 1 (
+    call :fail "ÎÞ·¨´ò¿ªÇ°¶ËÆô¶¯´°¿Ú"
+    exit /b 1
+)
+
+echo µÈ´ýÇ°¶ËÒ³Ãæ¾ÍÐ÷£¨×î¶à 120 ´Î³¢ÊÔ£©¡£Ê×´ÎÆô¶¯ÐèÒª±àÒëÒ³Ãæ£¬Í¨³£ 20-60 Ãë¡£
+call :wait_http "http://127.0.0.1:%FRONTEND_PORT%/login" 120
+if errorlevel 1 (
+    call :fail "Ç°¶Ë 120 ´Î³¢ÊÔÄÚÎ´¾ÍÐ÷£¬²é¿´ÈÕÖ¾£º%LOG_DIR%\frontend.log"
+    exit /b 1
+)
+
 echo.
-echo æœªå¯åŠ¨ Redis æ—¶ï¼Œçƒ­ç‚¹æŠ“å–è‡ªåŠ¨ä½¿ç”¨è¿›ç¨‹å†…å®šæ—¶ä»»åŠ¡ã€‚
-echo å…³é—­å¯¹åº”çš„å‘½ä»¤è¡Œçª—å£å³å¯åœæ­¢æœåŠ¡ã€‚
-timeout /t 5 >nul
+echo Æô¶¯Íê³É
+echo   Ç°¶ËÒ³Ãæ£ºhttp://127.0.0.1:%FRONTEND_PORT%/login
+echo   ½Ó¿ÚÎÄµµ£ºhttp://127.0.0.1:%BACKEND_PORT%/docs
+echo   ºó¶Ë½âÊÍÆ÷£º%VENV_PY%
+echo   ÔËÐÐÈÕÖ¾£º%LOG_DIR%
+echo.
+echo ¹Ø±Õ¶ÔÓ¦µÄÃüÁîÐÐ´°¿Ú¼´¿ÉÍ£Ö¹·þÎñ¡£
+if not defined GZH_NO_PAUSE (
+    echo.
+    echo ·þÎñÒÑÔÚ¸÷×ÔµÄ´°¿ÚÖÐÔËÐÐ¡£°´ÈÎÒâ¼ü¹Ø±Õ±¾Æô¶¯´°¿Ú...
+    pause >nul
+)
 exit /b 0
+
+:wait_http
+set "WAIT_URL=%~1"
+set "WAIT_MAX=%~2"
+set /a WAIT_TRIES=0
+set /a WAIT_DOTS=0
+:wait_http_loop
+curl.exe -s -f --max-time 2 -o NUL "%WAIT_URL%" >nul 2>&1
+if not errorlevel 1 (
+    echo.
+    exit /b 0
+)
+set /a WAIT_TRIES+=1
+set /a WAIT_DOTS+=1
+<nul set /p "=."
+if !WAIT_DOTS! GEQ 20 (
+    echo.
+    set /a WAIT_DOTS=0
+)
+if !WAIT_TRIES! GEQ %WAIT_MAX% (
+    echo.
+    exit /b 1
+)
+ping -n 2 127.0.0.1 >nul
+goto :wait_http_loop
+
+:port_busy
+netstat -ano | findstr /R /C:":%~1 .*LISTENING" >nul 2>&1
+exit /b %errorlevel%
+
+:fail
+echo.
+echo [Ê§°Ü] %~1
+if not defined GZH_NO_PAUSE pause >nul
+exit /b 1

@@ -198,6 +198,16 @@ class Settings(BaseSettings):
         path = Path(value or _default_upload_dir())
         return (path if path.is_absolute() else (PROJECT_ROOT / path).resolve()).as_posix()
 
+    @field_validator("HOTSPOT_EXTERNAL_PROXY", mode="before")
+    @classmethod
+    def normalize_hotspot_external_proxy(cls, value):
+        # httpx 0.26 只接受 socks5；socks5 由代理解析域名，语义与 socks5h 一致。
+        if isinstance(value, str):
+            text = value.strip()
+            if text.lower().startswith("socks5h://"):
+                return "socks5://" + text[len("socks5h://"):]
+        return value
+
     class Config:
         env_file = [str(PROJECT_ROOT / ".env"), str(BACKEND_ROOT / ".env")]
         case_sensitive = True

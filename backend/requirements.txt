@@ -13,11 +13,15 @@ alembic==1.13.1
 redis==5.0.3
 arq==0.25.0
 
-# AI - OpenAI 兼容协议
+# AI - OpenAI 兼容协议与 Claude / tiktoken 计数
 openai==1.10.0
+anthropic==0.18.1
+tiktoken==0.13.0
 
 # Web scraping
 httpx==0.26.0
+# httpx 的 SOCKS5 代理支持（HOTSPOT_EXTERNAL_PROXY）
+socksio==1.0.0
 beautifulsoup4==4.12.3
 feedparser==6.0.10
 
@@ -37,9 +41,10 @@ aiofiles==23.2.1
 python-dateutil==2.8.2
 pytz==2023.3.post1
 
-# Auth
+# Auth / 运行时凭据加密
 pyjwt[crypto]==2.8.0
 passlib[bcrypt]==1.7.4
+cryptography==44.0.1
 
 # Testing
 pytest==7.4.4
