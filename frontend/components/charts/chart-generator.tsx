@@ -82,7 +82,7 @@ export default function ChartGenerator({ isOpen, onClose, onInsert, topic }: Cha
         {/* Header */}
         <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200">
           <h2 className="text-xl font-semibold text-slate-900 flex items-center gap-2">
-            <BarChart3 className="w-5 h-5 text-indigo-600" />
+            <BarChart3 className="w-5 h-5 text-night" />
             生成数据图表
           </h2>
           <button
@@ -110,8 +110,8 @@ export default function ChartGenerator({ isOpen, onClose, onInsert, topic }: Cha
                       onClick={() => setChartType(type.value)}
                       className={`flex items-center gap-2 p-3 rounded-xl border transition-all ${
                         chartType === type.value
-                          ? 'border-indigo-600 bg-indigo-50 text-indigo-700'
-                          : 'border-slate-200 hover:border-indigo-300 hover:bg-slate-50'
+                          ? 'border-night bg-brand-soft text-night'
+                          : 'border-slate-200 hover:border-night/30 hover:bg-slate-50'
                       }`}
                     >
                       <Icon className="w-5 h-5" />
@@ -132,7 +132,7 @@ export default function ChartGenerator({ isOpen, onClose, onInsert, topic }: Cha
                 value={title}
                 onChange={(e) => setTitle(e.target.value)}
                 placeholder="例如：2024年销售数据"
-                className="w-full px-4 py-2.5 rounded-xl border border-slate-300 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 outline-none transition-all"
+                className="w-full px-4 py-2.5 rounded-xl border border-slate-300 focus:border-night/50 focus:ring-2 focus:ring-starlight/25 outline-none transition-all"
               />
             </div>
 
@@ -153,7 +153,7 @@ export default function ChartGenerator({ isOpen, onClose, onInsert, topic }: Cha
 第三季度,240
 第四季度,320`}
                 rows={8}
-                className="w-full px-4 py-3 rounded-xl border border-slate-300 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 outline-none transition-all resize-none font-mono text-sm"
+                className="w-full px-4 py-3 rounded-xl border border-slate-300 focus:border-night/50 focus:ring-2 focus:ring-starlight/25 outline-none transition-all resize-none font-mono text-sm"
               />
             </div>
 
@@ -168,7 +168,7 @@ export default function ChartGenerator({ isOpen, onClose, onInsert, topic }: Cha
             <button
               onClick={handleGenerate}
               disabled={isGenerating || (!dataText.trim() && !topic)}
-              className="w-full flex items-center justify-center gap-2 px-6 py-3 bg-gradient-to-r from-indigo-600 to-purple-600 text-white rounded-xl hover:shadow-lg hover:shadow-indigo-500/30 transition-all disabled:opacity-50 disabled:cursor-not-allowed font-medium"
+              className="w-full flex items-center justify-center gap-2 px-6 py-3 bg-gradient-to-r from-night to-night-elevated text-white rounded-xl hover:shadow-lg hover:shadow-night/30 transition-all disabled:opacity-50 disabled:cursor-not-allowed font-medium"
             >
               {isGenerating ? (
                 <>
@@ -194,7 +194,7 @@ export default function ChartGenerator({ isOpen, onClose, onInsert, topic }: Cha
                 
                 <button
                   onClick={handleInsert}
-                  className="w-full flex items-center justify-center gap-2 px-6 py-3 bg-indigo-600 text-white rounded-xl hover:bg-indigo-700 transition-all font-medium"
+                  className="w-full flex items-center justify-center gap-2 px-6 py-3 bg-night text-white rounded-xl hover:bg-night/90 transition-all font-medium"
                 >
                   插入到文章
                 </button>

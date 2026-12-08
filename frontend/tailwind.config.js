@@ -60,6 +60,21 @@ module.exports = {
           DEFAULT: "hsl(var(--card))",
           foreground: "hsl(var(--card-foreground))",
         },
+        /* 启星 · 夜航星光 */
+        night: {
+          DEFAULT: "hsl(var(--night))",
+          elevated: "hsl(var(--night-elevated))",
+          foreground: "hsl(var(--night-foreground))",
+        },
+        starlight: {
+          DEFAULT: "hsl(var(--starlight))",
+          foreground: "hsl(var(--starlight-foreground))",
+        },
+        "star-trail": "hsl(var(--star-trail))",
+        brand: {
+          soft: "hsl(var(--brand-soft))",
+          muted: "hsl(var(--brand-muted))",
+        },
       },
       fontSize: {
         '2xs': ['0.625rem', { lineHeight: '0.875rem' }],
@@ -91,8 +106,9 @@ module.exports = {
         'xl': '0 20px 25px -5px rgb(0 0 0 / 0.06), 0 8px 10px -6px rgb(0 0 0 / 0.02)',
         '2xl': '0 25px 50px -12px rgb(0 0 0 / 0.12)',
         'inner': 'inset 0 2px 4px 0 rgb(0 0 0 / 0.03)',
-        'glow': '0 0 20px -5px hsl(var(--primary) / 0.3)',
-        'glow-lg': '0 0 40px -10px hsl(var(--primary) / 0.4)',
+        'glow': '0 0 20px -5px hsl(var(--starlight) / 0.35)',
+        'glow-lg': '0 0 40px -10px hsl(var(--starlight) / 0.4)',
+        'brand': '0 8px 24px -6px hsl(var(--night) / 0.25)',
       },
       spacing: {
         '18': '4.5rem',

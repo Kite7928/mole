@@ -159,7 +159,7 @@ export default function AIStreamGenerator({
     if (progress?.type === 'complete') return <CheckCircle className="w-5 h-5 text-green-500" />
     if (isPaused) return <Pause className="w-5 h-5 text-yellow-500" />
     if (isGenerating) return <Loader2 className="w-5 h-5 text-blue-500 animate-spin" />
-    return <Sparkles className="w-5 h-5 text-purple-500" />
+    return <Sparkles className="w-5 h-5 text-starlight" />
   }
 
   // 获取状态文本
@@ -233,10 +233,10 @@ export default function AIStreamGenerator({
 
         {/* 生成的标题 */}
         {generatedTitle && (
-          <div className="p-3 bg-blue-500/10 border border-blue-500/20 rounded-lg">
+          <div className="p-3 bg-blue-500/10 border border-star-trail/25 rounded-lg">
             <div className="flex items-center gap-2 mb-1">
-              <FileText className="w-4 h-4 text-blue-400" />
-              <span className="text-xs text-blue-400">生成标题</span>
+              <FileText className="w-4 h-4 text-star-trail" />
+              <span className="text-xs text-star-trail">生成标题</span>
             </div>
             <p className="text-white font-medium">{generatedTitle}</p>
           </div>
@@ -264,7 +264,7 @@ export default function AIStreamGenerator({
             {!isGenerating && !displayedContent && (
               <Button
                 onClick={handleStart}
-                className="bg-blue-600 hover:bg-blue-700 text-white"
+                className="bg-night hover:bg-night/90 text-white"
               >
                 <Sparkles className="w-4 h-4 mr-2" />
                 开始生成

@@ -57,8 +57,8 @@ interface DataChartProps {
 
 // 默认颜色
 const DEFAULT_COLORS = [
-  '#6366f1', // indigo
-  '#8b5cf6', // purple
+  '#0B1220', // night
+  '#F5B942', // starlight
   '#ec4899', // pink
   '#22c55e', // green
   '#3b82f6', // blue

@@ -46,3 +46,10 @@ test('拉取列表时向服务端传递 source 平台 id', () => {
   assert.match(pageSource, /params\.set\('source', selectedPlatform\)/)
   assert.match(pageSource, /selectedPlatform !== 'all'/)
 })
+
+test('今日可写默认是猫日更池而不是全海滩', () => {
+  assert.match(pageSource, /useState<'cat' \| 'beach'>\('cat'\)/)
+  assert.match(pageSource, /useState<HotspotTimeRange>\('24h'\)/)
+  assert.match(pageSource, /猫只看这些/)
+  assert.match(pageSource, /全海滩/)
+})

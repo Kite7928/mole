@@ -1,5 +1,7 @@
 'use client'
 
+import { API_URL, apiFetch } from '@/lib/api'
+
 import { useState, useEffect } from 'react'
 import { Image, Check, Loader2 } from 'lucide-react'
 
@@ -24,6 +26,7 @@ const defaultStyles: ImageStyle[] = [
   { value: 'tech', label: '科技感', description: '未来主义，数字化元素', icon: '🔬' },
   { value: 'nature', label: '自然生态', description: '清新自然，绿色环保', icon: '🌿' },
   { value: 'chinese', label: '中国风', description: '水墨画风格，传统文化', icon: '🎋' },
+  { value: 'poster', label: '新中式海报', description: '限定色板海报插画，象征主体+负空间，适合文化与非遗题材', icon: '🏮' },
   { value: 'cartoon', label: '卡通插画', description: '可爱生动，适合轻松话题', icon: '🎭' },
   { value: 'realistic', label: '写实摄影', description: '真实自然，高清晰度', icon: '📷' },
 ]
@@ -36,7 +39,7 @@ export function ImageStyleSelector({ value, onChange, disabled }: ImageStyleSele
   useEffect(() => {
     const fetchStyles = async () => {
       try {
-        const response = await fetch('/api/articles/0/images/styles')
+        const response = await apiFetch(`${API_URL}/api/articles/0/images/styles`)
         if (response.ok) {
           const data = await response.json()
           if (Array.isArray(data) && data.length > 0) {
@@ -137,7 +140,7 @@ export function ImageCountSelector({
         ))}
       </div>
       <p className="text-xs text-gray-500">
-        包括1张封面图 + {value - 1}张段落配图
+        推荐 4 张：1 封面 + 3 正文（总模型 / 自测 / 对照）。当前：1 封面 + {Math.max(0, value - 1)} 张段落配图
       </p>
     </div>
   )
@@ -164,7 +167,7 @@ export function GenerateImagesButton({
       className={`w-full flex items-center justify-center gap-2 px-6 py-3 rounded-xl font-medium transition-all ${
         hasExistingImages
           ? 'bg-amber-100 text-amber-700 hover:bg-amber-200 border-2 border-amber-300'
-          : 'bg-gradient-to-r from-blue-500 to-purple-600 text-white hover:from-blue-600 hover:to-purple-700 shadow-lg hover:shadow-xl'
+          : 'bg-gradient-to-r from-night to-night-elevated text-white hover:brightness-110 shadow-lg hover:shadow-xl'
       } ${disabled || loading ? 'opacity-70 cursor-not-allowed' : ''}`}
     >
       {loading ? (

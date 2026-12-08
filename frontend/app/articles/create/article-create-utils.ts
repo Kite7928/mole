@@ -1,3 +1,5 @@
+import { CLASSIC_ANGLE_PUBLIC, type ClassicAngleId } from '../../../lib/shibeimao.ts'
+
 export type ArticleCreateStep = 'input' | 'titles' | 'preview'
 
 export interface ArticleCreateDraft {
@@ -655,31 +657,35 @@ export interface ClassicAngleOption {
   description: string
 }
 
-const DEFAULT_CLASSIC_ANGLES: ClassicAngleOption[] = [
-  {
-    id: 'person',
-    label: '人物对照',
-    description: '当代人物/事件与历史人物的可比性与差异',
-  },
-  {
-    id: 'institution',
-    label: '制度兴衰',
-    description: '政策/规则变化如何像历史上的变法与吏治',
-  },
-  {
-    id: 'moral',
-    label: '道德困境',
-    description: '公众争论背后的义利、脸面与底线',
-  },
-]
+const DEFAULT_CLASSIC_ANGLES: ClassicAngleOption[] = (
+  ['person', 'institution', 'moral'] as ClassicAngleId[]
+).map((id) => ({
+  id,
+  label: CLASSIC_ANGLE_PUBLIC[id].label,
+  description: CLASSIC_ANGLE_PUBLIC[id].description,
+}))
 
 const TAG_TO_ANGLE: Record<string, string> = {
   '人物对照': 'person',
-  '朝代隐喻': 'institution',
+  // 朝代隐喻常被消费/体验题误标；默认人物对照，避免一键成吏治文
+  '朝代隐喻': 'person',
   '典故直用': 'person',
   '制度兴衰': 'institution',
   '道德困境': 'moral',
 }
+
+/** 体验/消费/器物题：博览群书应用人物或品味对照，而非制度兴衰 */
+const LIFESTYLE_TOPIC =
+  /音箱|耳机|音响|数码|手机|电脑|相机|穿搭|护肤|美妆|美食|咖啡|茶|酒|家居|装修|旅行|酒店|宠物|健身|减肥|读书|阅读|写作|手作|收藏|搭配|心声|体验|开箱|测评|种草|好物|生活|习惯|睡眠|通勤/
+
+const INSTITUTION_TOPIC =
+  /改革|政策|监管|制度|税法|立法|条例|吏治|反腐|集权|治理|行政|体制|国务院|部委|议会|法案|合规|牌照/
+
+const MORAL_TOPIC =
+  /争议|道德|底线|正义|舆论|两难|人设|翻车|体面|脸面|道歉|举报|歧视|公平|良知/
+
+const PERSON_TOPIC =
+  /CEO|老板|创始人|总统|主席|人物|明星|主播|作者|导演|球员|将军|皇帝|首相|领袖|英雄/
 
 /** 粗判正文是否已是 HTML（用于富文本编辑器入口） */
 export function looksLikeHtml(content: string): boolean {
@@ -825,21 +831,66 @@ export function describeCharLimit(current: number, softLimit: number): {
 export function buildClassicAngleOptions(
   title: string,
   classicTags: string[] = [],
+  summary = '',
 ): ClassicAngleOption[] {
+  const text = `${title} ${summary}`
   const preferred = new Set(
     classicTags
       .map((tag) => TAG_TO_ANGLE[tag])
       .filter((id): id is string => Boolean(id)),
   )
 
-  // 标题弱信号
-  if (/改革|政策|监管|制度|税|法/.test(title)) preferred.add('institution')
-  if (/争议|道德|底线|正义|舆论/.test(title)) preferred.add('moral')
-  if (/CEO|老板|创始人|总统|主席|人物|明星/.test(title)) preferred.add('person')
+  if (INSTITUTION_TOPIC.test(text)) preferred.add('institution')
+  if (MORAL_TOPIC.test(text)) preferred.add('moral')
+  if (PERSON_TOPIC.test(text) || LIFESTYLE_TOPIC.test(text)) preferred.add('person')
+
+  // 纯体验/器物且无制度词：制度角沉底，人物对照置顶
+  const isLifestyle = LIFESTYLE_TOPIC.test(text) && !INSTITUTION_TOPIC.test(text)
+  if (isLifestyle) {
+    preferred.add('person')
+    preferred.delete('institution')
+  }
 
   const ordered = [
     ...DEFAULT_CLASSIC_ANGLES.filter((item) => preferred.has(item.id)),
     ...DEFAULT_CLASSIC_ANGLES.filter((item) => !preferred.has(item.id)),
   ]
+
+  if (isLifestyle) {
+    ordered.sort((a, b) => {
+      if (a.id === 'person') return -1
+      if (b.id === 'person') return 1
+      if (a.id === 'institution') return 1
+      if (b.id === 'institution') return -1
+      return 0
+    })
+  }
+
   return ordered.slice(0, 3)
+}
+
+/** 推草稿前自动配图张数：封面计入 max_images。
+ *  产品契约是「封面 + 总模型/自测/对照 3 张正文图」，故保底 4 张；
+ *  长文按密度追加，不设减档。 */
+export function resolveAdaptiveMaxImages(plainTextLength: number): number {
+  if (plainTextLength < 2200) return 4
+  return 5
+}
+
+export type ComplianceGateLike = {
+  blocking_issues: string[]
+  required_qualifications: string[]
+  warnings: string[]
+}
+
+/** 资质闸门拦截文案（纯函数，便于单测） */
+export function buildComplianceGateMessage(result: ComplianceGateLike): string {
+  const blocks = result.blocking_issues.map((item) => `- ${item}`).join('\n')
+  const required = result.required_qualifications.length > 0
+    ? `\n需补充资质：\n${result.required_qualifications.map((item) => `- ${item}`).join('\n')}`
+    : ''
+  const warningText = result.warnings.length > 0
+    ? `\n预警信息：\n${result.warnings.map((item) => `- ${item}`).join('\n')}`
+    : ''
+  return `推草稿前资质闸门已拦截：\n${blocks}${required}${warningText}`
 }

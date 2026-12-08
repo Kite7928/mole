@@ -1,5 +1,7 @@
 'use client'
 
+import { apiFetch } from '@/lib/api'
+
 import { useState, useEffect } from 'react'
 import { useRouter } from 'next/navigation'
 import {
@@ -95,6 +97,13 @@ export default function RssSourcesPage() {
   const [testing, setTesting] = useState<number | null>(null)
   const [deleting, setDeleting] = useState<number | null>(null)
   const [importingPresets, setImportingPresets] = useState(false)
+  const [rsshubBaseUrl, setRsshubBaseUrl] = useState('https://rsshub.app')
+  const [rsshubFallbacks, setRsshubFallbacks] = useState('https://rsshub.rssforever.com,https://rsshub.pseudoyu.com')
+  const [rsshubSource, setRsshubSource] = useState<'env' | 'database' | string>('env')
+  const [rsshubEffective, setRsshubEffective] = useState<string[]>([])
+  const [rsshubSaving, setRsshubSaving] = useState(false)
+  const [rsshubTesting, setRsshubTesting] = useState(false)
+  const [rsshubMessage, setRsshubMessage] = useState<string | null>(null)
 
   // 添加/编辑对话框状态
   const [isAddDialogOpen, setIsAddDialogOpen] = useState(false)
@@ -128,7 +137,7 @@ export default function RssSourcesPage() {
   const fetchSources = async () => {
     try {
       setLoading(true)
-      const response = await fetch(`${API_URL}/api/rss-sources?include_inactive=true`)
+      const response = await apiFetch(`${API_URL}/api/rss-sources?include_inactive=true`)
       if (response.ok) {
         const data = await response.json()
         if (data.success) {
@@ -142,8 +151,103 @@ export default function RssSourcesPage() {
     }
   }
 
+  const loadRsshubConfig = async () => {
+    try {
+      const response = await apiFetch(`${API_URL}/api/config/rsshub`)
+      if (!response.ok) return
+      const data = await response.json()
+      const config = data?.config || {}
+      setRsshubBaseUrl(typeof config.base_url === 'string' ? config.base_url : 'https://rsshub.app')
+      const fallbacks = Array.isArray(config.fallback_urls) ? config.fallback_urls : []
+      setRsshubFallbacks(fallbacks.join(','))
+      setRsshubEffective(Array.isArray(config.effective_urls) ? config.effective_urls : [])
+      setRsshubSource(typeof config.source === 'string' ? config.source : 'env')
+    } catch (error) {
+      console.error('获取 RSSHub 配置失败:', error)
+    }
+  }
+
+  const handleSaveRsshub = async () => {
+    setRsshubSaving(true)
+    setRsshubMessage(null)
+    try {
+      const fallback_urls = rsshubFallbacks
+        .split(',')
+        .map((item) => item.trim())
+        .filter(Boolean)
+      const response = await apiFetch(`${API_URL}/api/config/rsshub`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          base_url: rsshubBaseUrl.trim(),
+          fallback_urls,
+        }),
+      })
+      const data = await response.json().catch(() => ({} as any))
+      if (!response.ok) {
+        const detail = data?.detail
+        const message =
+          typeof detail === 'string'
+            ? detail
+            : typeof data?.message === 'string'
+              ? data.message
+              : `保存失败（HTTP ${response.status}）`
+        throw new Error(message)
+      }
+      const config = data?.config || {}
+      setRsshubBaseUrl(config.base_url || rsshubBaseUrl)
+      setRsshubFallbacks(Array.isArray(config.fallback_urls) ? config.fallback_urls.join(',') : rsshubFallbacks)
+      setRsshubEffective(Array.isArray(config.effective_urls) ? config.effective_urls : [])
+      setRsshubSource('database')
+      setRsshubMessage(data?.message || 'RSSHub 配置已保存')
+    } catch (error) {
+      setRsshubMessage(error instanceof Error ? error.message : '保存 RSSHub 配置失败')
+    } finally {
+      setRsshubSaving(false)
+    }
+  }
+
+  const handleTestRsshub = async () => {
+    setRsshubTesting(true)
+    setRsshubMessage(null)
+    try {
+      const fallback_urls = rsshubFallbacks
+        .split(',')
+        .map((item) => item.trim())
+        .filter(Boolean)
+      const response = await apiFetch(`${API_URL}/api/config/rsshub/test`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          base_url: rsshubBaseUrl.trim(),
+          fallback_urls,
+        }),
+      })
+      const data = await response.json().catch(() => ({} as any))
+      if (!response.ok) {
+        const detail = data?.detail
+        const message =
+          typeof detail === 'string'
+            ? detail
+            : typeof data?.message === 'string'
+              ? data.message
+              : `探测失败（HTTP ${response.status}）`
+        throw new Error(message)
+      }
+      const okCount = Array.isArray(data?.results)
+        ? data.results.filter((item: { ok?: boolean }) => item?.ok).length
+        : 0
+      setRsshubMessage(data?.message ? `${data.message}（可用 ${okCount} 个）` : `探测完成，可用 ${okCount} 个`)
+    } catch (error) {
+      setRsshubMessage(error instanceof Error ? error.message : '探测 RSSHub 失败')
+    } finally {
+      setRsshubTesting(false)
+    }
+  }
+
   useEffect(() => {
-    fetchSources()
+    void fetchSources()
+    void loadRsshubConfig()
   }, [])
 
   // 验证表单
@@ -170,7 +274,7 @@ export default function RssSourcesPage() {
 
     try {
       setIsSubmitting(true)
-      const response = await fetch(`${API_URL}/api/rss-sources/`, {
+      const response = await apiFetch(`${API_URL}/api/rss-sources/`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(formData)
@@ -198,7 +302,7 @@ export default function RssSourcesPage() {
 
     try {
       setIsSubmitting(true)
-      const response = await fetch(`${API_URL}/api/rss-sources/${editingSource.id}`, {
+      const response = await apiFetch(`${API_URL}/api/rss-sources/${editingSource.id}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(formData)
@@ -227,7 +331,7 @@ export default function RssSourcesPage() {
 
     try {
       setDeleting(id)
-      const response = await fetch(`${API_URL}/api/rss-sources/${id}`, {
+      const response = await apiFetch(`${API_URL}/api/rss-sources/${id}`, {
         method: 'DELETE'
       })
 
@@ -249,7 +353,7 @@ export default function RssSourcesPage() {
   const handleTestSource = async (id: number) => {
     try {
       setTesting(id)
-      const response = await fetch(`${API_URL}/api/rss-sources/${id}/test`, {
+      const response = await apiFetch(`${API_URL}/api/rss-sources/${id}/test`, {
         method: 'POST'
       })
 
@@ -270,7 +374,7 @@ export default function RssSourcesPage() {
   const handleFetchFromSource = async (id: number) => {
     try {
       setRefreshing(id)
-      const response = await fetch(`${API_URL}/api/rss-sources/${id}/fetch?limit=20`, {
+      const response = await apiFetch(`${API_URL}/api/rss-sources/${id}/fetch?limit=20`, {
         method: 'POST'
       })
 
@@ -315,7 +419,7 @@ export default function RssSourcesPage() {
 
     try {
       setImportingPresets(true)
-      const response = await fetch(`${API_URL}/api/rss-sources/import-presets`, {
+      const response = await apiFetch(`${API_URL}/api/rss-sources/import-presets`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -430,7 +534,7 @@ export default function RssSourcesPage() {
           </Button>
 
           <Button
-            className="bg-blue-600 hover:bg-blue-700 text-white"
+            className="bg-night hover:bg-night/90 text-white"
             onClick={openAddDialog}
           >
             <Plus className="w-4 h-4 mr-2" />
@@ -439,6 +543,75 @@ export default function RssSourcesPage() {
         </div>
       </div>
 
+      <Card className="bg-[#1A1D24] border-gray-800 mb-6">
+        <CardHeader className="py-4">
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <Globe className="w-5 h-5 text-emerald-400" />
+              <div>
+                <CardTitle className="text-base font-medium text-gray-300">RSSHub 实例</CardTitle>
+                <p className="text-xs text-gray-500 mt-1">
+                  主地址 + 兜底源，供热点抓取与 rsshub:// 路由解析。当前来源：{rsshubSource === 'database' ? '设置页已保存' : '环境变量/默认'}
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-2">
+              <Button
+                variant="outline"
+                className="border-gray-700 text-gray-300 hover:bg-gray-800"
+                onClick={() => void handleTestRsshub()}
+                disabled={rsshubTesting || rsshubSaving}
+              >
+                {rsshubTesting ? <Loader2 className="w-4 h-4 mr-2 animate-spin" /> : <RefreshCw className="w-4 h-4 mr-2" />}
+                探测可用性
+              </Button>
+              <Button
+                className="bg-emerald-600 hover:bg-emerald-700 text-white"
+                onClick={() => void handleSaveRsshub()}
+                disabled={rsshubSaving || rsshubTesting}
+              >
+                {rsshubSaving ? <Loader2 className="w-4 h-4 mr-2 animate-spin" /> : <CheckCircle className="w-4 h-4 mr-2" />}
+                保存
+              </Button>
+            </div>
+          </div>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div>
+              <Label className="text-gray-400">主 RSSHub 地址（RSSHUB_BASE_URL）</Label>
+              <Input
+                value={rsshubBaseUrl}
+                onChange={(event) => setRsshubBaseUrl(event.target.value)}
+                placeholder="https://rsshub.app"
+                className="mt-1 bg-[#0F1117] border-gray-700 text-white"
+              />
+              <p className="mt-1 text-xs text-gray-500">不要把未启动的 http://localhost:1200 设成唯一主源。</p>
+            </div>
+            <div>
+              <Label className="text-gray-400">兜底源（逗号分隔，RSSHUB_FALLBACK_URLS）</Label>
+              <Input
+                value={rsshubFallbacks}
+                onChange={(event) => setRsshubFallbacks(event.target.value)}
+                placeholder="https://rsshub.rssforever.com,https://rsshub.pseudoyu.com"
+                className="mt-1 bg-[#0F1117] border-gray-700 text-white"
+              />
+              <p className="mt-1 text-xs text-gray-500">主源失败时按顺序回退。</p>
+            </div>
+          </div>
+          {rsshubEffective.length > 0 && (
+            <div className="rounded-lg border border-gray-800 bg-[#0F1117] px-3 py-2 text-xs text-gray-400">
+              生效顺序：{rsshubEffective.join(' → ')}
+            </div>
+          )}
+          {rsshubMessage && (
+            <div className="rounded-lg border border-gray-700 bg-gray-900/60 px-3 py-2 text-sm text-gray-200">
+              {rsshubMessage}
+            </div>
+          )}
+        </CardContent>
+      </Card>
+
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         {/* 左侧：RSS源列表 */}
         <div className="lg:col-span-2 space-y-4">
@@ -446,7 +619,7 @@ export default function RssSourcesPage() {
             <CardHeader className="py-4">
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2">
-                  <Rss className="w-5 h-5 text-blue-400" />
+                  <Rss className="w-5 h-5 text-star-trail" />
                   <CardTitle className="text-base font-medium text-gray-300">自定义RSS源</CardTitle>
                 </div>
                 <span className="text-sm text-gray-500">
@@ -457,7 +630,7 @@ export default function RssSourcesPage() {
             <CardContent className="p-0">
               {loading ? (
                 <div className="text-center py-12">
-                  <Loader2 className="w-8 h-8 animate-spin text-blue-400 mx-auto mb-4" />
+                  <Loader2 className="w-8 h-8 animate-spin text-star-trail mx-auto mb-4" />
                   <p className="text-gray-500">加载中...</p>
                 </div>
               ) : sources.length === 0 ? (
@@ -489,7 +662,7 @@ export default function RssSourcesPage() {
                             </h4>
                             {getStatusBadge(source)}
                             {source.category && (
-                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-blue-500/10 text-blue-400 text-xs">
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-blue-500/10 text-star-trail text-xs">
                                 <Tag size={10} />
                                 {source.category}
                               </span>
@@ -538,7 +711,7 @@ export default function RssSourcesPage() {
                           <Button
                             variant="ghost"
                             size="sm"
-                            className="h-8 w-8 p-0 text-gray-500 hover:text-blue-400"
+                            className="h-8 w-8 p-0 text-gray-500 hover:text-star-trail"
                             onClick={() => handleFetchFromSource(source.id)}
                             disabled={refreshing === source.id || !source.is_active}
                             title="抓取新闻"
@@ -617,7 +790,7 @@ export default function RssSourcesPage() {
                 >
                   <div className="flex items-center justify-between mb-1">
                     <h4 className="text-sm font-medium text-white">{source.name}</h4>
-                    <span className="text-xs text-blue-400">{source.category}</span>
+                    <span className="text-xs text-star-trail">{source.category}</span>
                   </div>
                   <p className="text-xs text-gray-500">{source.description}</p>
                 </div>
@@ -628,7 +801,7 @@ export default function RssSourcesPage() {
           <Card className="bg-[#1A1D24] border-gray-800">
             <CardHeader className="py-4">
               <div className="flex items-center gap-2">
-                <Rss className="w-5 h-5 text-blue-400" />
+                <Rss className="w-5 h-5 text-star-trail" />
                 <CardTitle className="text-base font-medium text-gray-300">RSSHub模板</CardTitle>
               </div>
             </CardHeader>
@@ -644,7 +817,7 @@ export default function RssSourcesPage() {
                 >
                   <div className="flex items-center justify-between mb-1">
                     <h4 className="text-sm font-medium text-white">{source.name}</h4>
-                    <span className="text-xs text-blue-400">{source.category}</span>
+                    <span className="text-xs text-star-trail">{source.category}</span>
                   </div>
                   <p className="text-xs text-gray-500">{source.url}</p>
                 </div>
@@ -674,7 +847,7 @@ export default function RssSourcesPage() {
         <DialogContent className="bg-[#1A1D24] border-gray-800 text-white max-w-lg">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
-              <Plus className="w-5 h-5 text-blue-400" />
+              <Plus className="w-5 h-5 text-star-trail" />
               添加RSS源
             </DialogTitle>
           </DialogHeader>
@@ -746,7 +919,7 @@ export default function RssSourcesPage() {
             <Button
               onClick={handleAddSource}
               disabled={isSubmitting}
-              className="bg-blue-600 hover:bg-blue-700 text-white"
+              className="bg-night hover:bg-night/90 text-white"
             >
               {isSubmitting ? (
                 <>
@@ -766,7 +939,7 @@ export default function RssSourcesPage() {
         <DialogContent className="bg-[#1A1D24] border-gray-800 text-white max-w-lg">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
-              <Edit3 className="w-5 h-5 text-blue-400" />
+              <Edit3 className="w-5 h-5 text-star-trail" />
               编辑RSS源
             </DialogTitle>
           </DialogHeader>
@@ -836,7 +1009,7 @@ export default function RssSourcesPage() {
             <Button
               onClick={handleUpdateSource}
               disabled={isSubmitting}
-              className="bg-blue-600 hover:bg-blue-700 text-white"
+              className="bg-night hover:bg-night/90 text-white"
             >
               {isSubmitting ? (
                 <>

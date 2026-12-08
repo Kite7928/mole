@@ -78,7 +78,8 @@ export function saveLaterWriteList(items: LaterWriteItem[]): void {
   }
 }
 
-export function isInLaterWriteList(items: LaterWriteItem[], id: number): boolean {
+export function isInLaterWriteList(items: LaterWriteItem[], id: number | null | undefined): boolean {
+  if (id == null) return false
   return items.some((item) => item.id === id)
 }
 

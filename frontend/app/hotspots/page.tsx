@@ -45,6 +45,13 @@ import {
   isInLaterWriteList,
   type LaterWriteItem,
 } from './later-write'
+import {
+  CAT_MOODS,
+  buildYiZhaoPreview,
+  displayClassicTag,
+  recommendCatMood,
+  type CatMood,
+} from '@/lib/shibeimao'
 
 interface PlatformOption {
   id: string
@@ -132,6 +139,7 @@ export default function HotspotsPage() {
   const [createStyle, setCreateStyle] = useState('classic')
   const [createClassicAngleId, setCreateClassicAngleId] = useState<string>('person')
   const [classicAngleOptions, setClassicAngleOptions] = useState<ClassicAngleOption[]>([])
+  const [createCatMood, setCreateCatMood] = useState<CatMood>(CAT_MOODS[0])
   const [createAudience, setCreateAudience] = useState<'general' | 'creator' | 'professional'>('creator')
   const [createGoal, setCreateGoal] = useState<'insight' | 'growth' | 'conversion'>('insight')
   const [createEvidenceLevel, setCreateEvidenceLevel] = useState(4)
@@ -139,6 +147,8 @@ export default function HotspotsPage() {
   const [aiProviders, setAiProviders] = useState<AiProviderOption[]>([])
   const [createAiProvider, setCreateAiProvider] = useState('')
   const [createAiModel, setCreateAiModel] = useState('')
+  const [createAiModelOptions, setCreateAiModelOptions] = useState<Array<{ id: string; name: string }>>([])
+  const [createAiModelsLoading, setCreateAiModelsLoading] = useState(false)
   const [createdArticle, setCreatedArticle] = useState<CreatedArticle | null>(null)
   const [newsError, setNewsError] = useState<string | null>(null)
   const [outlineError, setOutlineError] = useState<string | null>(null)
@@ -158,8 +168,9 @@ export default function HotspotsPage() {
   const [showAdvancedFilters, setShowAdvancedFilters] = useState(false)
   const [minHeatScore, setMinHeatScore] = useState(0)
   const [maxHeatScore, setMaxHeatScore] = useState(100)
-  const [timeRange, setTimeRange] = useState<HotspotTimeRange>('all')
+  const [timeRange, setTimeRange] = useState<HotspotTimeRange>('24h')
   const [sortBy, setSortBy] = useState<HotspotSortBy>('writable')
+  const [feedScope, setFeedScope] = useState<'cat' | 'beach'>('cat')
 
   useEffect(() => {
     fetchNews()
@@ -169,6 +180,13 @@ export default function HotspotsPage() {
     fetchPlatforms()
     void loadAiProviders()
   }, [])
+
+  useEffect(() => {
+    if (createAiProvider) {
+      void loadCreateProviderModels(createAiProvider, createAiModel)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [createAiProvider])
 
   useEffect(() => {
     setLaterWriteItems(loadLaterWriteList())
@@ -204,6 +222,39 @@ export default function HotspotsPage() {
       setCreateAiModel(preferredModel || fallback?.model || '')
     } catch {
       setAiProviders([])
+    }
+  }
+
+  const loadCreateProviderModels = async (providerId: string, preferredModel = '') => {
+    if (!providerId) {
+      setCreateAiModelOptions([])
+      return
+    }
+    setCreateAiModelsLoading(true)
+    try {
+      const response = await fetchWithTimeout(`${API_URL}/api/config/providers/${encodeURIComponent(providerId)}/models`, {}, 15000)
+      const data = await readJsonSafe(response)
+      const payload = isRecord(data) ? data : {}
+      if (!response.ok) {
+        setCreateAiModelOptions([])
+        return
+      }
+      const raw = Array.isArray(payload.models) ? payload.models : []
+      const options = raw.flatMap((item) => {
+        if (!isRecord(item) || typeof item.id !== 'string' || !item.id.trim()) return []
+        const id = item.id.trim()
+        return [{ id, name: typeof item.name === 'string' && item.name.trim() ? item.name : id }]
+      })
+      setCreateAiModelOptions(options)
+      setCreateAiModel((current) => {
+        if (current && options.some((item) => item.id === current)) return current
+        if (preferredModel && options.some((item) => item.id === preferredModel)) return preferredModel
+        return options[0]?.id || current
+      })
+    } catch {
+      setCreateAiModelOptions([])
+    } finally {
+      setCreateAiModelsLoading(false)
     }
   }
 
@@ -388,9 +439,14 @@ export default function HotspotsPage() {
     setCreatedArticle(null)
     setCreateError(null)
     setShowCreateAdvanced(false)
-    const angles = buildClassicAngleOptions(news.title, news.classicTags)
+    const angles = buildClassicAngleOptions(
+      news.title,
+      news.classicTags,
+      news.summary || '',
+    )
     setClassicAngleOptions(angles)
     setCreateClassicAngleId(angles[0]?.id || 'person')
+    setCreateCatMood(recommendCatMood(news.title, news.summary || ''))
     setCreateStyle('classic')
     setShowCreateModal(true)
   }
@@ -456,6 +512,7 @@ export default function HotspotsPage() {
             style_card: createStyleCard,
             classic_angle: (classicAngleOptions.find((item) => item.id === createClassicAngleId)
               || classicAngleOptions[0])?.description,
+            cat_mood: createCatMood.id,
             ai_provider: createAiProvider || undefined,
             model: createAiModel.trim() || undefined,
           }),
@@ -495,6 +552,7 @@ export default function HotspotsPage() {
     maxScore: maxHeatScore,
     timeRange,
     sortBy,
+    feedScope,
   }
   const filteredNews = filterAndSortHotspots(hotNews, filterState)
   const displayNews: HotNewsItem[] = listMode === 'later'
@@ -522,7 +580,7 @@ export default function HotspotsPage() {
               </div>
               <div>
                 <h1 className="text-xl font-semibold text-slate-900">今日可写</h1>
-                <p className="text-sm text-slate-500">全源混排 · 可写分排序 · 古典滤镜一键全稿</p>
+                <p className="text-sm text-slate-500">拾贝猫日更池 · 24 小时内 · 猫不叼的不进榜</p>
               </div>
             </div>
 
@@ -542,7 +600,7 @@ export default function HotspotsPage() {
                   type="button"
                   onClick={() => setListMode('feed')}
                   className={`px-3 py-1.5 rounded-lg text-xs font-medium ${
-                    listMode === 'feed' ? 'bg-violet-500 text-white' : 'text-slate-600 hover:bg-slate-50'
+                    listMode === 'feed' ? 'bg-night text-white' : 'text-slate-600 hover:bg-slate-50'
                   }`}
                 >
                   今日可写
@@ -551,7 +609,7 @@ export default function HotspotsPage() {
                   type="button"
                   onClick={() => setListMode('later')}
                   className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1 ${
-                    listMode === 'later' ? 'bg-violet-500 text-white' : 'text-slate-600 hover:bg-slate-50'
+                    listMode === 'later' ? 'bg-night text-white' : 'text-slate-600 hover:bg-slate-50'
                   }`}
                 >
                   <Bookmark className="w-3.5 h-3.5" />
@@ -599,11 +657,31 @@ export default function HotspotsPage() {
                 placeholder="搜索热点话题、关键词..."
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-white border border-slate-200 text-sm focus:outline-none focus:border-violet-400 focus:ring-2 focus:ring-violet-100"
+                className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-white border border-slate-200 text-sm focus:outline-none focus:border-night/40 focus:ring-2 focus:ring-starlight/25"
               />
             </div>
 
             <div className="flex items-center gap-3">
+              <div className="flex items-center rounded-xl border border-slate-200 bg-white p-1">
+                <button
+                  type="button"
+                  onClick={() => setFeedScope('cat')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-medium ${
+                    feedScope === 'cat' ? 'bg-night text-white' : 'text-slate-600 hover:bg-slate-50'
+                  }`}
+                >
+                  猫只看这些
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setFeedScope('beach')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-medium ${
+                    feedScope === 'beach' ? 'bg-night text-white' : 'text-slate-600 hover:bg-slate-50'
+                  }`}
+                >
+                  全海滩
+                </button>
+              </div>
               <div className="flex bg-white border border-slate-200 rounded-xl p-1 gap-1 overflow-x-auto max-w-full">
                 {platformsLoading ? (
                   <div className="px-3 py-1.5 text-sm text-slate-400">加载中...</div>
@@ -614,7 +692,7 @@ export default function HotspotsPage() {
                       onClick={() => setSelectedPlatform(platform.id)}
                       className={`px-3 py-1.5 rounded-lg text-sm font-medium transition-colors whitespace-nowrap ${
                         selectedPlatform === platform.id
-                          ? 'bg-violet-500 text-white'
+                          ? 'bg-night text-white'
                           : 'text-slate-600 hover:bg-slate-100'
                       }`}
                     >
@@ -626,10 +704,10 @@ export default function HotspotsPage() {
 
               <div className="flex items-center gap-1 rounded-xl bg-white border border-slate-200 p-1 overflow-x-auto">
                 {[
-                  { id: 'all', name: '全部时间' },
-                  { id: '1h', name: '1小时' },
-                  { id: '6h', name: '6小时' },
                   { id: '24h', name: '24小时' },
+                  { id: '6h', name: '6小时' },
+                  { id: '1h', name: '1小时' },
+                  { id: 'all', name: '全部时间' },
                 ].map((time) => (
                   <button
                     key={time.id}
@@ -649,14 +727,14 @@ export default function HotspotsPage() {
                 onClick={() => setShowAdvancedFilters(!showAdvancedFilters)}
                 className={`flex items-center gap-2 px-4 py-2 rounded-xl border text-sm font-medium transition-colors ${
                   showAdvancedFilters
-                    ? 'bg-violet-50 border-violet-300 text-violet-700'
+                    ? 'bg-brand-soft border-night/30 text-night'
                     : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
                 }`}
               >
                 <SlidersHorizontal className="w-4 h-4" />
                 高级筛选
-                {(minHeatScore > 0 || maxHeatScore < 100 || timeRange !== 'all' || sortBy !== 'writable') && (
-                  <span className="w-2 h-2 rounded-full bg-violet-500"></span>
+                {(minHeatScore > 0 || maxHeatScore < 100 || timeRange !== '24h' || sortBy !== 'writable' || feedScope !== 'cat') && (
+                  <span className="w-2 h-2 rounded-full bg-night"></span>
                 )}
               </button>
 
@@ -700,7 +778,7 @@ export default function HotspotsPage() {
                     max="100"
                     value={minHeatScore}
                     onChange={(e) => setMinHeatScore(Math.min(Number(e.target.value), maxHeatScore - 10))}
-                    className="flex-1 accent-violet-500"
+                    className="flex-1 accent-night"
                   />
                   <input
                     type="range"
@@ -708,7 +786,7 @@ export default function HotspotsPage() {
                     max="100"
                     value={maxHeatScore}
                     onChange={(e) => setMaxHeatScore(Math.max(Number(e.target.value), minHeatScore + 10))}
-                    className="flex-1 accent-violet-500"
+                    className="flex-1 accent-night"
                   />
                 </div>
                 <div className="flex justify-between mt-1 text-xs text-slate-400">
@@ -721,7 +799,7 @@ export default function HotspotsPage() {
               {/* 排序方式 */}
               <div>
                 <label className="text-sm font-medium text-slate-700 flex items-center gap-2 mb-3">
-                  <ArrowUpDown className="w-4 h-4 text-violet-500" />
+                  <ArrowUpDown className="w-4 h-4 text-star-trail" />
                   排序方式
                 </label>
                 <div className="flex gap-2">
@@ -736,7 +814,7 @@ export default function HotspotsPage() {
                       onClick={() => setSortBy(sort.id as HotspotSortBy)}
                       className={`flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-medium transition-colors ${
                         sortBy === sort.id
-                          ? 'bg-violet-50 border border-violet-200 text-violet-700'
+                          ? 'bg-brand-soft border border-night/20 text-night'
                           : 'bg-slate-50 border border-slate-200 text-slate-600 hover:bg-slate-100'
                       }`}
                       title={sort.desc}
@@ -754,8 +832,9 @@ export default function HotspotsPage() {
                   onClick={() => {
                     setMinHeatScore(0)
                     setMaxHeatScore(100)
-                    setTimeRange('all')
+                    setTimeRange('24h')
                     setSortBy('writable')
+                    setFeedScope('cat')
                   }}
                   className="text-sm text-slate-500 hover:text-slate-700 flex items-center gap-1"
                 >
@@ -764,7 +843,7 @@ export default function HotspotsPage() {
                 </button>
                 <button
                   onClick={() => setShowAdvancedFilters(false)}
-                  className="px-6 py-2 rounded-xl bg-violet-500 text-white text-sm font-medium hover:bg-violet-600 transition-colors"
+                  className="px-6 py-2 rounded-xl bg-night text-white text-sm font-medium hover:bg-night transition-colors"
                 >
                   收起
                 </button>
@@ -777,7 +856,7 @@ export default function HotspotsPage() {
         <div className="flex flex-wrap items-center gap-4 text-sm">
           <span className="text-slate-500">
             共 <span className="font-semibold text-slate-900">{displayNews.length}</span> 条
-            {listMode === 'later' ? '稍后写' : '热点'}
+            {listMode === 'later' ? '稍后写' : feedScope === 'cat' ? '可叼' : '海滩'}
           </span>
           <span className="text-slate-300">|</span>
           <span className="text-slate-500">
@@ -804,10 +883,16 @@ export default function HotspotsPage() {
                 <button onClick={() => setMaxHeatScore(100)}><X className="w-3 h-3" /></button>
               </span>
             )}
-            {timeRange !== 'all' && (
+            {timeRange !== '24h' && (
               <span className="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-blue-50 text-blue-700 text-xs">
-                {timeRange === '1h' ? '1小时内' : timeRange === '6h' ? '6小时内' : timeRange === '24h' ? '24小时内' : '7天内'}
-                <button onClick={() => setTimeRange('all')}><X className="w-3 h-3" /></button>
+                {timeRange === '1h' ? '1小时内' : timeRange === '6h' ? '6小时内' : timeRange === 'all' ? '全部时间' : '7天内'}
+                <button onClick={() => setTimeRange('24h')}><X className="w-3 h-3" /></button>
+              </span>
+            )}
+            {feedScope === 'beach' && (
+              <span className="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-amber-50 text-amber-800 text-xs">
+                全海滩（含不宜写）
+                <button onClick={() => setFeedScope('cat')}><X className="w-3 h-3" /></button>
               </span>
             )}
           </div>
@@ -816,7 +901,7 @@ export default function HotspotsPage() {
         {/* 内容区 */}
         {newsLoading ? (
           <div className="flex items-center justify-center py-20">
-            <Loader2 className="w-8 h-8 animate-spin text-violet-500" />
+            <Loader2 className="w-8 h-8 animate-spin text-star-trail" />
           </div>
         ) : newsError ? (
           <div className="text-center py-16 bg-white rounded-2xl border border-red-100">
@@ -832,10 +917,14 @@ export default function HotspotsPage() {
           <div className="text-center py-16 bg-white rounded-2xl border border-slate-200">
             <Newspaper className="w-12 h-12 text-slate-300 mx-auto mb-4" />
             <p className="text-slate-500 font-medium">
-              {listMode === 'later' ? '稍后写列表是空的' : '暂无符合条件的热点'}
+              {listMode === 'later' ? '稍后写列表是空的' : feedScope === 'cat' ? '这潮里没有猫看得上的' : '暂无符合条件的热点'}
             </p>
             <p className="text-sm text-slate-400 mt-1">
-              {listMode === 'later' ? '在今日可写卡片上点「稍后」收藏选题' : '尝试调整筛选条件或刷新获取最新热点'}
+              {listMode === 'later'
+                ? '在今日可写卡片上点「稍后」收藏选题'
+                : feedScope === 'cat'
+                  ? '可切「全海滩」看被滤掉的题，或刷新后再捡'
+                  : '尝试调整筛选条件或刷新获取最新热点'}
             </p>
           </div>
         ) : (
@@ -852,7 +941,7 @@ export default function HotspotsPage() {
                 return (
                   <div
                     key={news.id}
-                    className="group relative bg-white rounded-2xl border border-slate-200 hover:border-violet-300 hover:shadow-lg transition-all duration-300 overflow-hidden"
+                    className="group relative bg-white rounded-2xl border border-slate-200 hover:border-night/30 hover:shadow-lg transition-all duration-300 overflow-hidden"
                   >
                     <div className="flex items-stretch">
                       {/* 热度指示条 - 左侧 */}
@@ -883,7 +972,7 @@ export default function HotspotsPage() {
 
                           </div>
 
-                          <h3 className="font-medium text-slate-900 truncate group-hover:text-violet-600 transition-colors">
+                          <h3 className="font-medium text-slate-900 truncate group-hover:text-night transition-colors">
                             {news.title}
                           </h3>
                         </div>
@@ -901,7 +990,7 @@ export default function HotspotsPage() {
                           <span className="text-xs text-slate-400">可写 · 热{news.hotScore}</span>
                           <div className="flex flex-wrap justify-end gap-1 max-w-[9rem]">
                             {news.classicTags.slice(0, 2).map((tag) => (
-                              <span key={tag} className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 text-[10px]">{tag}</span>
+                              <span key={tag} className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 text-[10px]">{displayClassicTag(tag)}</span>
                             ))}
                           </div>
                         </div>
@@ -915,7 +1004,7 @@ export default function HotspotsPage() {
                             className={`hidden sm:flex items-center gap-2 px-4 py-2 rounded-xl text-white text-sm font-medium transition-all disabled:opacity-50 disabled:cursor-not-allowed ${
                               isHot
                                 ? 'bg-gradient-to-r from-orange-500 to-red-500 hover:from-orange-600 hover:to-red-600'
-                                : 'bg-gradient-to-r from-violet-500 to-purple-600 hover:from-violet-600 hover:to-purple-700'
+                                : 'bg-gradient-to-r from-night to-night-elevated hover:brightness-110'
                             }`}
                           >
                             <Sparkles className="w-4 h-4" />
@@ -969,7 +1058,7 @@ export default function HotspotsPage() {
               return (
                 <div
                   key={news.id}
-                  className="group relative bg-white rounded-2xl border border-slate-200 hover:border-violet-300 hover:shadow-xl transition-all duration-300 overflow-hidden"
+                  className="group relative bg-white rounded-2xl border border-slate-200 hover:border-night/30 hover:shadow-xl transition-all duration-300 overflow-hidden"
                 >
                   {/* 热度指示条 */}
                   <div className={`h-1.5 ${
@@ -1003,7 +1092,7 @@ export default function HotspotsPage() {
                     </div>
 
                     {/* 标题 */}
-                    <h3 className="font-semibold text-slate-900 mb-2 line-clamp-2 group-hover:text-violet-600 transition-colors text-base leading-relaxed">
+                    <h3 className="font-semibold text-slate-900 mb-2 line-clamp-2 group-hover:text-night transition-colors text-base leading-relaxed">
                       {news.title}
                     </h3>
 
@@ -1062,7 +1151,7 @@ export default function HotspotsPage() {
                         className={`flex-1 flex items-center justify-center gap-2 px-3 py-2.5 rounded-xl text-white text-sm font-medium transition-all disabled:opacity-50 disabled:cursor-not-allowed ${
                           isHot
                             ? 'bg-gradient-to-r from-orange-500 to-red-500 hover:from-orange-600 hover:to-red-600 shadow-lg shadow-orange-200'
-                            : 'bg-gradient-to-r from-violet-500 to-purple-600 hover:from-violet-600 hover:to-purple-700 shadow-lg shadow-violet-200'
+                            : 'bg-gradient-to-r from-night to-night-elevated hover:brightness-110 shadow-lg shadow-night/20'
                         }`}
                       >
                         <Sparkles className="w-4 h-4" />
@@ -1131,12 +1220,12 @@ export default function HotspotsPage() {
               <>
                 <div className="px-6 py-5 border-b border-slate-100">
                   <div className="flex items-center gap-3">
-                    <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-violet-500 to-purple-600 flex items-center justify-center">
+                    <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-night to-night-elevated flex items-center justify-center">
                       <Sparkles className="w-5 h-5 text-white" />
                     </div>
                     <div>
-                      <h3 className="text-lg font-semibold text-slate-900">古典滤镜一键全稿</h3>
-                      <p className="text-sm text-slate-500">先用推荐配置，需要时再展开调整</p>
+                      <h3 className="text-lg font-semibold text-slate-900">拾贝猫一键全稿</h3>
+                      <p className="text-sm text-slate-500">今天海滩上这些，猫只叼这一枚。典故是刺，不是盔甲。</p>
                     </div>
                   </div>
                 </div>
@@ -1149,15 +1238,39 @@ export default function HotspotsPage() {
                     {creatingNews.classicTags?.length > 0 && (
                       <div className="mt-2 flex flex-wrap gap-1">
                         {creatingNews.classicTags.map((tag) => (
-                          <span key={tag} className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 text-[10px]">{tag}</span>
+                          <span key={tag} className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 text-[10px]">{displayClassicTag(tag)}</span>
                         ))}
                       </div>
                     )}
                   </div>
 
+                  {createStyle === 'classic' && (
+                    <div className="mb-5">
+                      <label className="text-sm font-medium text-slate-700 mb-2 block">今日猫态</label>
+                      <p className="mb-2 text-[11px] leading-4 text-slate-500">一篇只用一个声音。蹭腿的留给最假的那条热。</p>
+                      <div className="grid grid-cols-2 gap-2">
+                        {CAT_MOODS.map((mood) => (
+                          <button
+                            key={mood.id}
+                            type="button"
+                            onClick={() => setCreateCatMood(mood)}
+                            className={`w-full text-left p-3 rounded-xl border-2 transition-all ${
+                              createCatMood.id === mood.id
+                                ? 'border-night bg-brand-soft'
+                                : 'border-slate-100 hover:border-slate-200'
+                            }`}
+                          >
+                            <div className="text-sm font-medium text-slate-900">{mood.label}</div>
+                            <div className="text-xs text-slate-500 mt-0.5">{mood.hint}</div>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
                   {createStyle === 'classic' && classicAngleOptions.length > 0 && (
                     <div className="mb-5">
-                      <label className="text-sm font-medium text-slate-700 mb-2 block">古典切入角</label>
+                      <label className="text-sm font-medium text-slate-700 mb-2 block">写法</label>
                       <div className="space-y-2">
                         {classicAngleOptions.map((angle) => (
                           <button
@@ -1166,7 +1279,7 @@ export default function HotspotsPage() {
                             onClick={() => setCreateClassicAngleId(angle.id)}
                             className={`w-full text-left p-3 rounded-xl border-2 transition-all ${
                               createClassicAngleId === angle.id
-                                ? 'border-violet-500 bg-violet-50'
+                                ? 'border-night bg-brand-soft'
                                 : 'border-slate-100 hover:border-slate-200'
                             }`}
                           >
@@ -1178,18 +1291,25 @@ export default function HotspotsPage() {
                     </div>
                   )}
 
-                  <div className="mb-5 rounded-xl border border-violet-100 bg-violet-50/70 p-4">
+                  <div className="mb-5 rounded-xl border border-brand-muted bg-brand-soft/80 p-4">
                     <div className="flex items-start justify-between gap-3">
                       <div>
-                        <p className="text-sm font-medium text-violet-900">已使用推荐配置</p>
-                        <p className="mt-1 text-xs leading-5 text-violet-700">
-                          古典滤镜 · 有趣有观点 · 全文重写
+                        <p className="text-sm font-medium text-night">这一照</p>
+                        <pre className="mt-1 whitespace-pre-wrap text-xs leading-5 text-night font-sans">
+                          {buildYiZhaoPreview({
+                            mood: createCatMood,
+                            angleLabel: classicAngleOptions.find((item) => item.id === createClassicAngleId)?.label || '像谁',
+                            newsTitle: creatingNews.title,
+                          })}
+                        </pre>
+                        <p className="mt-1.5 text-[11px] leading-4 text-slate-500">
+                          拾贝猫 · 一个猫态 + 一个写法 · 典故点到为止
                           {createAiProvider ? ` · AI：${aiProviders.find((item) => item.provider === createAiProvider)?.name || createAiProvider}${createAiModel ? ` / ${createAiModel}` : ''}` : ''}
                         </p>
                       </div>
                       <button
                         onClick={() => setShowCreateAdvanced((value) => !value)}
-                        className="text-xs font-medium text-violet-700 hover:text-violet-900"
+                        className="text-xs font-medium text-night hover:text-night"
                       >
                         {showCreateAdvanced ? '收起设置' : '高级设置'}
                       </button>
@@ -1208,7 +1328,7 @@ export default function HotspotsPage() {
                               onClick={() => setCreateStyle(style.id)}
                               className={`relative p-3 rounded-xl border-2 text-left transition-all ${
                                 createStyle === style.id
-                                  ? 'border-violet-500 bg-violet-50'
+                                  ? 'border-night bg-brand-soft'
                                   : 'border-slate-100 hover:border-slate-200'
                               }`}
                             >
@@ -1280,12 +1400,19 @@ export default function HotspotsPage() {
                         </div>
                         <div>
                           <label className="text-sm font-medium text-slate-700 mb-2 block">模型</label>
-                          <input
-                            value={createAiModel}
+                          <select
+                            value={createAiModelOptions.some((item) => item.id === createAiModel) ? createAiModel : ''}
                             onChange={(e) => setCreateAiModel(e.target.value)}
-                            placeholder="使用设置页默认模型"
-                            className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm text-slate-700 bg-white"
-                          />
+                            disabled={createAiModelsLoading || createAiModelOptions.length === 0}
+                            className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm text-slate-700 bg-white disabled:bg-slate-100"
+                          >
+                            <option value="">
+                              {createAiModelsLoading ? '正在获取模型…' : createAiModelOptions.length === 0 ? '未获取到模型' : '请选择模型'}
+                            </option>
+                            {createAiModelOptions.map((item) => (
+                              <option key={item.id} value={item.id}>{item.id}</option>
+                            ))}
+                          </select>
                         </div>
                       </div>
 
@@ -1323,7 +1450,7 @@ export default function HotspotsPage() {
                   )}
 
                   {/* 提示 */}
-                  <div className="p-3 rounded-xl bg-violet-50 text-sm text-violet-700">
+                  <div className="p-3 rounded-xl bg-brand-soft text-sm text-night">
                     <p>AI 将自动为您：</p>
                     <ul className="mt-2 space-y-1 text-xs">
                       <li className="flex items-center gap-2">
@@ -1351,7 +1478,7 @@ export default function HotspotsPage() {
                   </button>
                   <button
                     onClick={executeQuickCreate}
-                    className="flex-1 flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-gradient-to-r from-violet-500 to-purple-600 text-white font-medium hover:opacity-90"
+                    className="flex-1 flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-gradient-to-r from-night to-night-elevated text-white font-medium hover:opacity-90"
                   >
                     <Sparkles className="w-4 h-4" />
                     一键全稿
@@ -1367,13 +1494,13 @@ export default function HotspotsPage() {
                   <div className="relative w-20 h-20 mx-auto mb-6">
                     <div className="absolute inset-0 rounded-full border-4 border-slate-100" />
                     <div
-                      className="absolute inset-0 rounded-full border-4 border-violet-500 transition-all duration-500"
+                      className="absolute inset-0 rounded-full border-4 border-night transition-all duration-500"
                       style={{
                         clipPath: `polygon(50% 0%, 100% 0%, 100% 100%, 50% 100%, 50% ${100 - createProgress}%, ${50 + createProgress/2}% ${100 - createProgress}%, ${50 - createProgress/2}% ${100 - createProgress}%)`
                       }}
                     />
                     <div className="absolute inset-0 flex items-center justify-center">
-                      <span className="text-lg font-bold text-violet-600">{createProgress}%</span>
+                      <span className="text-lg font-bold text-night">{createProgress}%</span>
                     </div>
                   </div>
 
@@ -1399,7 +1526,7 @@ export default function HotspotsPage() {
                     <div key={idx} className="flex items-center gap-3">
                       <div className={`w-6 h-6 rounded-full flex items-center justify-center ${
                         createProgress >= step.progress
-                          ? 'bg-violet-500 text-white'
+                          ? 'bg-night text-white'
                           : 'bg-slate-100 text-slate-400'
                       }`}>
                         {createProgress >= step.progress ? (
@@ -1454,7 +1581,7 @@ export default function HotspotsPage() {
                 <div className="flex flex-col gap-2">
                   <button
                     onClick={goToEdit}
-                    className="flex items-center justify-center gap-2 px-4 py-3 rounded-xl bg-gradient-to-r from-violet-500 to-purple-600 text-white font-medium hover:opacity-90"
+                    className="flex items-center justify-center gap-2 px-4 py-3 rounded-xl bg-gradient-to-r from-night to-night-elevated text-white font-medium hover:opacity-90"
                   >
                     <PenTool className="w-4 h-4" />
                     继续编辑
@@ -1513,7 +1640,7 @@ export default function HotspotsPage() {
                 </div>
               ) : isGeneratingOutline ? (
                 <div className="flex flex-col items-center py-12">
-                  <Loader2 className="w-8 h-8 animate-spin text-violet-500 mb-4" />
+                  <Loader2 className="w-8 h-8 animate-spin text-star-trail mb-4" />
                   <p className="text-slate-600 font-medium">AI 正在构思大纲...</p>
                 </div>
               ) : generatedOutlines.length > 0 ? (
@@ -1526,13 +1653,13 @@ export default function HotspotsPage() {
                       aria-pressed={selectedOutlineIndex === index}
                       className={`w-full text-left p-4 rounded-xl border transition-all ${
                         selectedOutlineIndex === index
-                          ? 'bg-violet-50 border-violet-400 ring-2 ring-violet-100'
-                          : 'bg-slate-50 border-transparent hover:bg-violet-50 hover:border-violet-200'
+                          ? 'bg-brand-soft border-night/40 ring-2 ring-starlight/25'
+                          : 'bg-slate-50 border-transparent hover:bg-brand-soft hover:border-night/20'
                       }`}
                     >
                       <div className="flex items-center gap-3 mb-2">
                         <span className={`w-6 h-6 rounded-lg text-white text-xs font-semibold flex items-center justify-center ${
-                          selectedOutlineIndex === index ? 'bg-violet-600' : 'bg-violet-500'
+                          selectedOutlineIndex === index ? 'bg-night' : 'bg-night'
                         }`}>
                           {selectedOutlineIndex === index ? <Check className="w-3.5 h-3.5" /> : index + 1}
                         </span>
@@ -1542,7 +1669,7 @@ export default function HotspotsPage() {
                       <ul className="space-y-1 ml-9">
                         {outline.points.slice(0, 3).map((point, pIndex) => (
                           <li key={pIndex} className="flex items-start gap-2 text-sm text-slate-500">
-                            <div className="w-1 h-1 rounded-full bg-violet-400 mt-2 flex-shrink-0" />
+                            <div className="w-1 h-1 rounded-full bg-star-trail mt-2 flex-shrink-0" />
                             {point}
                           </li>
                         ))}

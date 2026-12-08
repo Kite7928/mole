@@ -251,22 +251,22 @@ export default function HomePage() {
   }
 
   return (
-    <div className="min-h-screen bg-[radial-gradient(circle_at_top,_#edf8ff_0%,_#f9fbfd_45%,_#f2f4f7_100%)] pb-24">
+    <div className="min-h-screen bg-[radial-gradient(circle_at_top,_#eef3f9_0%,_#f4f7fb_45%,_#eef1f5_100%)] pb-24">
       <div className="mx-auto w-full max-w-md px-3 py-4 md:max-w-3xl md:px-6">
-        <section className="relative overflow-hidden rounded-3xl bg-[linear-gradient(180deg,rgba(236,246,255,0.98),rgba(255,255,255,0.96))] px-4 py-4 shadow-lg">
-          <div className="pointer-events-none absolute inset-x-0 top-0 h-24 bg-[radial-gradient(circle_at_top_left,rgba(87,181,255,0.18),transparent_55%),radial-gradient(circle_at_top_right,rgba(84,214,146,0.16),transparent_45%)]" />
+        <section className="relative overflow-hidden rounded-3xl bg-[linear-gradient(180deg,rgba(238,243,249,0.98),rgba(255,255,255,0.96))] px-4 py-4 shadow-lg">
+          <div className="pointer-events-none absolute inset-x-0 top-0 h-24 bg-[radial-gradient(circle_at_top_left,rgba(91,141,239,0.16),transparent_55%),radial-gradient(circle_at_top_right,rgba(245,185,66,0.14),transparent_45%)]" />
           <div className="pointer-events-none absolute -right-5 top-10 h-24 w-24 rounded-full bg-white/40 blur-2xl" />
           <div className="flex items-start justify-between">
             <div>
               <p className="text-xs font-medium text-slate-500">{dateLabel}</p>
               <h1 className="mt-1.5 text-[2rem] font-semibold leading-none tracking-tight text-slate-900">下午好</h1>
-              <p className="mt-2 text-sm text-slate-500">把灵感变成成品，只差一次开始。</p>
+              <p className="mt-2 text-sm text-slate-500">从热点到草稿，一颗星的距离。</p>
             </div>
-            <div className="relative h-12 w-12 rounded-full bg-[linear-gradient(135deg,#51d48c,#7ea4ff)] p-[2px] shadow-lg">
-              <div className="flex h-full w-full items-center justify-center rounded-full bg-white text-[11px] font-semibold text-slate-700">
-                GZH
+            <div className="relative h-12 w-12 rounded-full bg-[linear-gradient(135deg,#0B1220,#1a2744)] p-[2px] shadow-lg shadow-night/20">
+              <div className="flex h-full w-full items-center justify-center rounded-full bg-white text-[12px] font-bold text-night">
+                启
               </div>
-              <span className="absolute -bottom-0.5 -right-0.5 h-3.5 w-3.5 rounded-full border-2 border-white bg-emerald-400" />
+              <span className="absolute -bottom-0.5 -right-0.5 h-3.5 w-3.5 rounded-full border-2 border-white bg-starlight" />
             </div>
           </div>
 
@@ -291,9 +291,9 @@ export default function HomePage() {
           </div>
 
           <div className="mt-4 grid grid-cols-[1.2fr_0.8fr] gap-3">
-            <div className="rounded-2xl bg-[linear-gradient(135deg,rgba(15,23,42,0.92),rgba(30,41,59,0.86))] px-4 py-4 text-white shadow-lg">
+            <div className="rounded-2xl bg-[linear-gradient(135deg,rgba(11,18,32,0.95),rgba(26,39,68,0.9))] px-4 py-4 text-white shadow-lg">
               <div className="flex items-center gap-2 text-[11px] text-slate-300">
-                <Stars className="h-3.5 w-3.5 text-cyan-300" />
+                <Stars className="h-3.5 w-3.5 text-starlight" />
                 今日创作引擎
               </div>
               <p className="mt-3 text-2xl font-semibold leading-none">{todayEnergy}</p>
@@ -315,10 +315,10 @@ export default function HomePage() {
         </section>
 
         <section className="mt-3.5 grid grid-cols-[1.55fr_1fr] gap-3">
-          <div className="relative overflow-hidden rounded-3xl bg-[linear-gradient(180deg,#eef7ff,#ffffff)] p-4.5 shadow-md">
-            <div className="pointer-events-none absolute right-0 top-0 h-24 w-24 rounded-full bg-sky-100/70 blur-2xl" />
-            <div className="inline-flex rounded-full bg-white/90 px-3 py-1 text-[11px] font-semibold text-sky-700">
-              AI 创作
+          <div className="relative overflow-hidden rounded-3xl bg-[linear-gradient(180deg,#eef3f9,#ffffff)] p-4.5 shadow-md">
+            <div className="pointer-events-none absolute right-0 top-0 h-24 w-24 rounded-full bg-starlight/20 blur-2xl" />
+            <div className="inline-flex rounded-full bg-white/90 px-3 py-1 text-[11px] font-semibold text-night">
+              拾贝猫 · 启星
             </div>
             <h2 className="mt-3 text-[2rem] font-semibold leading-none tracking-tight text-slate-900">开始创作</h2>
             <p className="mt-2 text-xs text-slate-500">一键生成标题、结构与正文</p>
@@ -326,7 +326,7 @@ export default function HomePage() {
             <div className="mt-5 flex items-center gap-3">
               <button
                 onClick={() => router.push('/articles/create')}
-                className="rounded-full bg-slate-900 px-4 py-2 text-sm font-semibold text-white shadow-lg shadow-slate-900/15"
+                className="rounded-full bg-night px-4 py-2 text-sm font-semibold text-starlight-foreground shadow-lg shadow-night/20"
               >
                 去写作
               </button>

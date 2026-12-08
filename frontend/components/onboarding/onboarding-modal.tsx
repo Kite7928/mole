@@ -2,10 +2,12 @@
 
 import { useState } from 'react'
 import { useRouter } from 'next/navigation'
-import { Sparkles, X, ArrowRight, CheckCircle2, PenLine, Zap } from 'lucide-react'
+import { X, ArrowRight, PenLine, Zap } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card'
 import { Checkbox } from '@/components/ui/checkbox'
+import { BrandIcon } from '@/components/brand/brand-mark'
+import { BRAND } from '@/lib/brand'
 
 interface OnboardingModalProps {
   isOpen: boolean
@@ -23,22 +25,22 @@ export function OnboardingModal({ isOpen, onClose, onStart }: OnboardingModalPro
     {
       icon: '✨',
       title: 'AI 智能写作',
-      description: '输入主题，3分钟生成高质量文章'
+      description: '输入主题，快速生成可编辑草稿'
     },
     {
       icon: '🔥',
-      title: '热点追踪',
-      description: '实时监控全网热点，抓住流量风口'
+      title: '热点发现',
+      description: '汇聚可信来源，5 分钟找到可写选题'
     },
     {
       icon: '📱',
-      title: '一键发布',
-      description: '微信公众号自动排版发布'
+      title: '草稿同步',
+      description: '仅创建微信公众号草稿，不自动群发'
     },
     {
       icon: '🎨',
-      title: '爆款风格',
-      description: '10+种写作风格，轻松写出10w+'
+      title: '主题排版',
+      description: '应用 GZH 主题规范，预览成稿效果'
     }
   ]
 
@@ -70,15 +72,15 @@ export function OnboardingModal({ isOpen, onClose, onStart }: OnboardingModalPro
             <X className="w-5 h-5 text-gray-400" />
           </button>
           
-          <div className="w-20 h-20 bg-gradient-to-br from-blue-500 to-purple-600 rounded-2xl flex items-center justify-center mx-auto mb-6 shadow-lg shadow-blue-500/20">
-            <Sparkles className="w-10 h-10 text-white" />
+          <div className="w-20 h-20 bg-gradient-to-br from-night to-night-elevated rounded-2xl flex items-center justify-center mx-auto mb-6 shadow-lg shadow-night/30 text-starlight">
+            <BrandIcon size={40} className="text-starlight" />
           </div>
-          
-          <CardTitle className="text-3xl font-bold bg-gradient-to-r from-blue-400 to-purple-500 bg-clip-text text-transparent">
-            欢迎使用 AI 写作助手
+
+          <CardTitle className="text-3xl font-bold bg-gradient-to-r from-star-trail to-starlight bg-clip-text text-transparent">
+            欢迎使用 {BRAND.name}
           </CardTitle>
           <CardDescription className="text-gray-400 text-lg mt-2">
-            专为自媒体创作者打造，让 AI 成为你的内容合伙人
+            {BRAND.slogan}
           </CardDescription>
         </CardHeader>
         
@@ -87,7 +89,7 @@ export function OnboardingModal({ isOpen, onClose, onStart }: OnboardingModalPro
             {features.map((feature, index) => (
               <div 
                 key={index}
-                className="p-4 rounded-xl bg-white/5 border border-white/10 hover:border-blue-500/30 hover:bg-white/[0.07] transition-all cursor-pointer group"
+                className="p-4 rounded-xl bg-white/5 border border-white/10 hover:border-star-trail/40 hover:bg-white/[0.07] transition-all cursor-pointer group"
               >
                 <div className="text-3xl mb-2 group-hover:scale-110 transition-transform">{feature.icon}</div>
                 <h3 className="font-semibold text-white mb-1">{feature.title}</h3>
@@ -97,11 +99,11 @@ export function OnboardingModal({ isOpen, onClose, onStart }: OnboardingModalPro
           </div>
 
           {/* 快速入口 */}
-          <div className="mb-6 p-4 rounded-xl bg-gradient-to-r from-blue-500/10 to-purple-500/10 border border-blue-500/20">
+          <div className="mb-6 p-4 rounded-xl bg-gradient-to-r from-night/10 to-starlight/10 border border-star-trail/25">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-3">
-                <div className="w-10 h-10 rounded-lg bg-blue-500/20 flex items-center justify-center">
-                  <Zap className="w-5 h-5 text-blue-400" />
+                <div className="w-10 h-10 rounded-lg bg-star-trail/20 flex items-center justify-center">
+                  <Zap className="w-5 h-5 text-star-trail" />
                 </div>
                 <div>
                   <h4 className="font-medium text-white">想直接开始写作？</h4>
@@ -109,7 +111,7 @@ export function OnboardingModal({ isOpen, onClose, onStart }: OnboardingModalPro
                 </div>
               </div>
               <Button
-                className="bg-blue-600 hover:bg-blue-700"
+                className="bg-night hover:bg-night/90"
                 onClick={handleQuickStart}
               >
                 <PenLine className="w-4 h-4 mr-2" />
@@ -127,7 +129,7 @@ export function OnboardingModal({ isOpen, onClose, onStart }: OnboardingModalPro
               稍后再说
             </Button>
             <Button
-              className="flex-1 bg-gradient-to-r from-blue-600 to-purple-600 hover:from-blue-700 hover:to-purple-700"
+              className="flex-1 bg-gradient-to-r from-night to-night-elevated hover:brightness-110"
               onClick={onStart}
             >
               开始引导
@@ -141,7 +143,7 @@ export function OnboardingModal({ isOpen, onClose, onStart }: OnboardingModalPro
               id="dontShowAgain"
               checked={dontShowAgain}
               onCheckedChange={(checked) => setDontShowAgain(checked as boolean)}
-              className="border-gray-600 data-[state=checked]:bg-blue-600"
+              className="border-gray-600 data-[state=checked]:bg-night"
             />
             <label 
               htmlFor="dontShowAgain" 

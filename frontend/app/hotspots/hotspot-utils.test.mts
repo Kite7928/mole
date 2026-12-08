@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  CAT_FEED_MIN_WRITE_SCORE,
   computeWriteScore,
   filterAndSortHotspots,
   formatRelativeTime,
   getWritingRecommendation,
+  isForbiddenTopic,
   mapCanonicalHotspot,
   mapNewsItem,
   scoreClassicFit,
@@ -126,6 +128,7 @@ test('平台筛选使用 source id 而非中文 name', () => {
     maxScore: 100,
     timeRange: 'all',
     sortBy: 'hot',
+    feedScope: 'beach',
   }, NOW)
   assert.equal(byId.length, 1)
   assert.equal(byId[0].source, 'weibo')
@@ -137,6 +140,7 @@ test('平台筛选使用 source id 而非中文 name', () => {
     maxScore: 100,
     timeRange: 'all',
     sortBy: 'hot',
+    feedScope: 'beach',
   }, NOW)
   assert.equal(byChineseName.length, 0)
 })
@@ -170,6 +174,7 @@ test('默认按可写分排序，不修改原数组', () => {
     maxScore: 100,
     timeRange: 'all',
     sortBy: 'writable',
+    feedScope: 'beach',
   }, NOW)
 
   assert.equal(result.length, 2)
@@ -192,6 +197,7 @@ test('按搜索、来源、时间和分数筛选', () => {
     maxScore: 100,
     timeRange: '24h',
     sortBy: 'hot',
+    feedScope: 'beach',
   }, NOW)
 
   assert.deepEqual(result.map((item) => item.id), [1])
@@ -210,7 +216,58 @@ test('相关度排序优先标题命中，再参考可写分', () => {
     maxScore: 100,
     timeRange: 'all',
     sortBy: 'relevance',
+    feedScope: 'beach',
   }, NOW)
 
   assert.deepEqual(result.map((item) => item.id), [2, 1])
+})
+
+test('禁写清单拦住无结构灾难和纯盘面，放过人设翻车', () => {
+  assert.equal(isForbiddenTopic('矿难遇难人数上升', ''), true)
+  assert.equal(isForbiddenTopic('北向资金今日净流入', '收盘点位创新高'), true)
+  assert.equal(isForbiddenTopic('明星人设翻车后致歉', '评论区两难'), false)
+})
+
+test('猫日更池默认丢掉禁写题和低可写分', () => {
+  const items = [
+    mapNewsItem({
+      id: 1,
+      title: '王安石变法与当代监管改革',
+      url: 'https://a.example',
+      source: 'zhihu',
+      hot_score: 88,
+      created_at: '2026-07-20T11:00:00Z',
+    }, NOW),
+    mapNewsItem({
+      id: 2,
+      title: '北向资金今日净流入与收盘点位',
+      url: 'https://b.example',
+      source: 'weibo',
+      hot_score: 99,
+      created_at: '2026-07-20T11:30:00Z',
+    }, NOW),
+  ].filter((item): item is NonNullable<typeof item> => item !== null)
+
+  const catFeed = filterAndSortHotspots(items, {
+    query: '',
+    source: 'all',
+    minScore: 0,
+    maxScore: 100,
+    timeRange: '24h',
+    sortBy: 'writable',
+    feedScope: 'cat',
+  }, NOW)
+  const beach = filterAndSortHotspots(items, {
+    query: '',
+    source: 'all',
+    minScore: 0,
+    maxScore: 100,
+    timeRange: '24h',
+    sortBy: 'hot',
+    feedScope: 'beach',
+  }, NOW)
+
+  assert.ok(catFeed.every((item) => item.writeScore >= CAT_FEED_MIN_WRITE_SCORE))
+  assert.equal(catFeed.some((item) => item.id === 2), false)
+  assert.ok(beach.some((item) => item.id === 2))
 })

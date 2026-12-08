@@ -147,8 +147,8 @@ export function AIProviderStatus() {
               <div className="text-2xl font-bold text-blue-600">{overview.enabled_count}</div>
               <div className="text-sm text-muted-foreground">已启用</div>
             </div>
-            <div className="bg-purple-50 dark:bg-purple-950/20 p-4 rounded-lg text-center">
-              <div className="text-2xl font-bold text-purple-600">
+            <div className="bg-brand-soft dark:bg-night/30 p-4 rounded-lg text-center">
+              <div className="text-2xl font-bold text-night">
                 {overview.has_recommended ? '✓' : '-'}
               </div>
               <div className="text-sm text-muted-foreground">
@@ -160,16 +160,16 @@ export function AIProviderStatus() {
 
         {/* 推荐提供商 */}
         {overview?.has_recommended && (
-          <div className="bg-gradient-to-r from-purple-50 to-blue-50 dark:from-purple-950/20 dark:to-blue-950/20 border border-purple-200 dark:border-purple-800 p-4 rounded-lg">
+          <div className="bg-gradient-to-r from-brand-soft to-brand-muted dark:from-night/40 dark:to-night-elevated/40 border border-brand-muted dark:border-white/15 p-4 rounded-lg">
             <div className="flex items-center space-x-3">
-              <div className="bg-purple-100 dark:bg-purple-900 p-2 rounded-full">
-                <Star className="h-5 w-5 text-purple-600 dark:text-purple-400" />
+              <div className="bg-brand-muted dark:bg-night-elevated p-2 rounded-full">
+                <Star className="h-5 w-5 text-night dark:text-starlight" />
               </div>
               <div className="flex-1">
-                <h4 className="font-medium text-purple-900 dark:text-purple-100">
+                <h4 className="font-medium text-night dark:text-starlight-foreground">
                   推荐提供商: {overview.recommended_name}
                 </h4>
-                <p className="text-sm text-purple-700 dark:text-purple-300">
+                <p className="text-sm text-night dark:text-starlight-foreground/80">
                   系统将优先使用此提供商进行AI内容生成
                 </p>
               </div>
@@ -196,7 +196,7 @@ export function AIProviderStatus() {
                   key={provider.provider}
                   className={`flex items-center justify-between p-3 rounded-lg border ${
                     provider.is_default
-                      ? 'bg-purple-50 dark:bg-purple-950/20 border-purple-200 dark:border-purple-800'
+                      ? 'bg-brand-soft dark:bg-night/30 border-brand-muted dark:border-white/15'
                       : 'bg-green-50 dark:bg-green-950/20 border-green-200 dark:border-green-800'
                   }`}
                 >

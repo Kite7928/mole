@@ -41,13 +41,15 @@ import {
   deleteArticle,
   getArticle,
   generateArticleImages,
-  publishToWechat,
+  publishArticleToWechatDraft,
   checkPublishCompliance,
   listGzhThemes,
   convertWithGzhTheme,
   type GzhThemeOption,
   scoreTitle,
   checkSensitiveContent,
+  checkArticleQuality,
+  type ArticleQualityReport,
   type AIRuntimeConfig,
   type PublishComplianceResult,
   type TitleScoreResponse,
@@ -55,13 +57,21 @@ import {
 } from '@/lib/api'
 import { API_URL } from '@/lib/api'
 import RichEditor from '@/components/rich-editor'
-import GenerationConfigPanel, { type AiProviderOption } from '@/components/generation-config-panel'
+import GenerationConfigPanel, { type AiModelOption, type AiProviderOption } from '@/components/generation-config-panel'
 import { trackEvent } from '@/lib/analytics'
 import {
   ARTICLE_CREATE_DRAFT_KEY,
+  HOTSPOT_OUTLINE_HANDOFF_KEY,
+  SERVER_EDIT_BACKUP_KEY_PREFIX,
+  buildServerDraftFingerprint,
   createArticleCreateDraft,
+  createServerDraftSnapshot,
+  createServerEditBackup,
+  formatHotspotOutlineTopic,
   getDraftAgeLabel,
   parseArticleCreateDraft,
+  parseHotspotOutlineHandoff,
+  parseServerEditBackup,
   extractSourceChecklist,
   countPendingSourceChecks,
   sourceCheckKindLabel,
@@ -78,6 +88,8 @@ import {
   createDraftHistoryEntry,
   parseDraftHistory,
   markdownToEditorHtml,
+  resolveAdaptiveMaxImages as resolveAdaptiveMaxImagesByLength,
+  buildComplianceGateMessage,
   type SourceCheckItem,
   type WorkbenchScrollTarget,
   type DraftHistoryEntry,
@@ -134,11 +146,13 @@ interface PrePublishCheckResult {
   sensitiveCount: number
   sensitiveMatches: SensitiveWordMatch[]
   filteredContent?: string
+  contentQuality: ArticleQualityReport | null
   formatWarnings: string[]
   blockingIssues: string[]
 }
 
 type QualityCheckStatus = 'unchecked' | 'pass' | 'warning' | 'blocked'
+type ServerSaveStatus = 'idle' | 'dirty' | 'saving' | 'saved' | 'error'
 
 const MISSING_IMAGE_WARNING = '正文暂未包含配图，建议添加至少1张配图提升阅读完成率'
 
@@ -154,6 +168,9 @@ export default function ArticleCreate() {
   const [aiModel, setAiModel] = useState('')
   const [aiProvider, setAiProvider] = useState('')
   const [aiProviders, setAiProviders] = useState<AiProviderOption[]>([])
+  const [aiModelOptions, setAiModelOptions] = useState<AiModelOption[]>([])
+  const [aiModelsLoading, setAiModelsLoading] = useState(false)
+  const [aiModelsError, setAiModelsError] = useState('')
   const [writingStyle, setWritingStyle] = useState('professional')
   const [generatedTitles, setGeneratedTitles] = useState<TitleOption[]>([])
   const [generatedContent, setGeneratedContent] = useState<GeneratedContentState | null>(null)
@@ -165,7 +182,7 @@ export default function ArticleCreate() {
   const [mobileMoreOpen, setMobileMoreOpen] = useState(false)
   const [focusMode, setFocusMode] = useState(false)
   const [showWechatPreview, setShowWechatPreview] = useState(true)
-  const [gzhTheme, setGzhTheme] = useState('red-white')
+  const [gzhTheme, setGzhTheme] = useState('moyu-green')
   const [gzhThemes, setGzhThemes] = useState<GzhThemeOption[]>([])
   const [gzhThemesLoading, setGzhThemesLoading] = useState(false)
   const [themedHtml, setThemedHtml] = useState('')
@@ -185,6 +202,7 @@ export default function ArticleCreate() {
   const [imageProvider, setImageProvider] = useState('')
   const [coverImageUrl, setCoverImageUrl] = useState<string>('')
   const [newsSource, setNewsSource] = useState<{title?: string, source?: string} | null>(null)
+  const [articleSourceUrl, setArticleSourceUrl] = useState('')
   const [isScoringTitle, setIsScoringTitle] = useState(false)
   const [titleScores, setTitleScores] = useState<Record<string, TitleScoreResponse>>({})
   const [activeTitleScore, setActiveTitleScore] = useState<TitleScoreResponse | null>(null)
@@ -196,7 +214,20 @@ export default function ArticleCreate() {
   const [pageFeedback, setPageFeedback] = useState<PageFeedback | null>(null)
   const [draftStatus, setDraftStatus] = useState<'idle' | 'restored' | 'saved'>('idle')
   const [draftSavedAt, setDraftSavedAt] = useState<string>('')
+  const [serverSaveStatus, setServerSaveStatus] = useState<ServerSaveStatus>('idle')
+  const [serverSavedAt, setServerSavedAt] = useState<string>('')
   const isRestoringDraft = useRef(false)
+  const lastServerDraftFingerprintRef = useRef('')
+  const currentServerDraftFingerprintRef = useRef('')
+  const restoredServerBackupPendingRef = useRef(false)
+  const serverSaveQueueRef = useRef<Promise<void>>(Promise.resolve())
+  const allowNavigationRef = useRef(false)
+
+  const enqueueServerUpdate = (operation: () => Promise<void>): Promise<void> => {
+    const queued = serverSaveQueueRef.current.catch(() => undefined).then(operation)
+    serverSaveQueueRef.current = queued
+    return queued
+  }
 
   const getAIRuntimeConfig = (): AIRuntimeConfig => {
     if (!aiProvider.trim()) {
@@ -285,20 +316,16 @@ export default function ArticleCreate() {
 
       const providers = [...configuredOptions, ...typeOptions]
       setImageProviders(providers)
-      // 默认链路：Pollinations > Pexels；通义已从默认策略移除
+      // 默认链路：Pollinations > Pexels > 通义万相
       const preferred = configuredOptions.find((item) => item.provider_type === 'pollinations' && item.configured)
         || configuredOptions.find((item) => item.provider_type === 'pexels' && item.configured)
-        || configuredOptions.find((item) => item.is_default && item.configured && item.provider_type !== 'tongyi_wanxiang')
-        || configuredOptions.find((item) => item.configured && item.provider_type !== 'tongyi_wanxiang')
+        || configuredOptions.find((item) => item.provider_type === 'tongyi_wanxiang' && item.configured)
+        || configuredOptions.find((item) => item.is_default && item.configured)
+        || configuredOptions.find((item) => item.configured)
         || providers.find((item) => item.provider_type === 'pollinations')
         || providers[0]
       if (preferred) {
-        setImageProvider((prev) => {
-          if (!prev || prev === 'tongyi_wanxiang') {
-            return preferred.provider_type
-          }
-          return prev
-        })
+        setImageProvider((prev) => prev || preferred.provider_type)
       }
     } catch {
       // 图片服务配置读取失败时保留手动输入兜底
@@ -313,13 +340,51 @@ export default function ArticleCreate() {
     }
   }
 
+  const loadProviderModels = async (providerId: string, preferredModel = '') => {
+    if (!providerId) {
+      setAiModelOptions([])
+      setAiModelsError('')
+      return
+    }
+    setAiModelsLoading(true)
+    setAiModelsError('')
+    try {
+      const response = await apiFetch(`${API_URL}/api/config/providers/${encodeURIComponent(providerId)}/models`)
+      const data: unknown = await response.json().catch(() => ({}))
+      const payload = data && typeof data === 'object' ? data as Record<string, unknown> : {}
+      if (!response.ok) {
+        throw new Error(typeof payload.detail === 'string' ? payload.detail : '模型列表读取失败')
+      }
+      const raw = Array.isArray(payload.models) ? payload.models : []
+      const options: AiModelOption[] = raw.flatMap((item) => {
+        if (!item || typeof item !== 'object') return []
+        const row = item as Record<string, unknown>
+        const id = typeof row.id === 'string' ? row.id.trim() : ''
+        if (!id) return []
+        return [{ id, name: typeof row.name === 'string' && row.name.trim() ? row.name : id }]
+      })
+      setAiModelOptions(options)
+      setAiModel((current) => {
+        if (current && options.some((item) => item.id === current)) return current
+        if (preferredModel && options.some((item) => item.id === preferredModel)) return preferredModel
+        return options[0]?.id || current
+      })
+    } catch (error) {
+      setAiModelOptions([])
+      setAiModelsError(error instanceof Error ? error.message : '模型列表读取失败')
+    } finally {
+      setAiModelsLoading(false)
+    }
+  }
+
   const getSelectedImageProvider = () => {
     const selected = imageProvider.trim()
-    if (selected && selected !== 'tongyi_wanxiang') return selected
+    if (selected) return selected
     return imageProviders.find((item) => item.provider_type === 'pollinations' && item.configured)?.provider_type
       || imageProviders.find((item) => item.provider_type === 'pexels' && item.configured)?.provider_type
-      || imageProviders.find((item) => item.is_default && item.configured && item.provider_type !== 'tongyi_wanxiang')?.provider_type
-      || imageProviders.find((item) => item.configured && item.provider_type !== 'tongyi_wanxiang')?.provider_type
+      || imageProviders.find((item) => item.provider_type === 'tongyi_wanxiang' && item.configured)?.provider_type
+      || imageProviders.find((item) => item.is_default && item.configured)?.provider_type
+      || imageProviders.find((item) => item.configured)?.provider_type
       || 'pollinations'
   }
 
@@ -329,10 +394,17 @@ export default function ArticleCreate() {
   }, [])
 
   useEffect(() => {
+    void loadProviderModels(aiProvider, aiModel)
+    // 仅随提供商切换拉取；aiModel 作 preferred 初始值，不加入依赖以免循环
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [aiProvider])
+
+  useEffect(() => {
     const params = new URLSearchParams(window.location.search)
     const editId = params.get('editId')
     const articleId = params.get('article_id')
     const fromNews = params.get('from_news')
+    const fromOutline = params.get('from') === 'hotspot-outline'
     const titleFromNews = params.get('title')
     const sourceFromNews = params.get('source')
     const existingArticleId = editId || articleId
@@ -345,13 +417,46 @@ export default function ArticleCreate() {
         void loadArticle(parsedArticleId)
       }
       if (fromNews && titleFromNews) {
+        const decodedSource = sourceFromNews ? decodeURIComponent(sourceFromNews) : undefined
         setNewsSource({
           title: decodeURIComponent(titleFromNews),
-          source: sourceFromNews ? decodeURIComponent(sourceFromNews) : undefined,
+          source: decodedSource,
         })
+        if (decodedSource?.startsWith('http')) setArticleSourceUrl(decodedSource)
       }
       isRestoringDraft.current = true
       return
+    }
+
+    if (fromNews && titleFromNews) {
+      const decodedTitle = decodeURIComponent(titleFromNews)
+      const decodedSource = sourceFromNews ? decodeURIComponent(sourceFromNews) : undefined
+      setTopic(decodedTitle)
+      setNewsSource({ title: decodedTitle, source: decodedSource })
+      if (decodedSource?.startsWith('http')) setArticleSourceUrl(decodedSource)
+    }
+
+    if (fromOutline) {
+      const outlineHandoff = parseHotspotOutlineHandoff(
+        window.sessionStorage.getItem(HOTSPOT_OUTLINE_HANDOFF_KEY),
+      )
+      if (outlineHandoff) {
+        setStep('input')
+        setTopic(formatHotspotOutlineTopic(outlineHandoff))
+        setNewsSource({
+          title: outlineHandoff.hotspotTitle,
+          source: outlineHandoff.sourceName || outlineHandoff.sourceUrl,
+        })
+        setArticleSourceUrl(outlineHandoff.sourceUrl)
+        setPageFeedback({
+          tone: 'info',
+          message: `已带入“${outlineHandoff.angle}”大纲，可直接生成标题候选。`,
+        })
+        window.sessionStorage.removeItem(HOTSPOT_OUTLINE_HANDOFF_KEY)
+        setDraftHistory(parseDraftHistory(window.localStorage.getItem(ARTICLE_CREATE_HISTORY_KEY)))
+        isRestoringDraft.current = true
+        return
+      }
     }
 
     const localDraft = parseArticleCreateDraft(window.localStorage.getItem(ARTICLE_CREATE_DRAFT_KEY))
@@ -364,17 +469,21 @@ export default function ArticleCreate() {
       setGenerateCoverImage(localDraft.generateCoverImage)
       setAutoGenerateInlineImages(localDraft.autoGenerateInlineImages)
       setGeneratedTitles(localDraft.generatedTitles)
-      setSelectedTitleCandidates(localDraft.selectedTitleCandidates.slice(0, 2))
+      setSelectedTitleCandidates(localDraft.selectedTitleCandidates.slice(0, 1))
       setGeneratedContent(localDraft.generatedContent)
       setContentVariants(localDraft.contentVariants)
       setActiveVariantKey(localDraft.activeVariantKey)
       setEditingContent(prepareContentForEditor(localDraft.editingContent, 'rich'))
+      if (localDraft.gzhTheme) {
+        setGzhTheme(localDraft.gzhTheme)
+      }
       setDraftStatus('restored')
       setDraftSavedAt(localDraft.savedAt)
       setPageFeedback({ tone: 'info', message: '已恢复上次未保存的本地草稿。' })
     }
     setDraftHistory(parseDraftHistory(window.localStorage.getItem(ARTICLE_CREATE_HISTORY_KEY)))
     isRestoringDraft.current = true
+  }, [])
 
   useEffect(() => {
     let active = true
@@ -384,6 +493,10 @@ export default function ArticleCreate() {
         if (!active) return
         setGzhThemes(items)
         try {
+          // 编辑已有文章时，主题以服务端文章字段为准，避免列表加载覆盖
+          const params = new URLSearchParams(window.location.search)
+          const editingExisting = Boolean(params.get('editId') || params.get('article_id'))
+          if (editingExisting) return
           const saved = window.localStorage.getItem('article-create:gzh-theme')
           const recommended = items.find((item) => item.recommended)
           if (saved && items.some((item) => item.id === saved)) {
@@ -477,8 +590,6 @@ export default function ArticleCreate() {
     }
   }, [step, editingContent, gzhTheme, generatedContent?.content])
 
-  }, [])
-
   useEffect(() => {
     if (!isRestoringDraft.current || isEditMode) return
     const hasDraftContent = Boolean(
@@ -504,6 +615,7 @@ export default function ArticleCreate() {
         contentVariants,
         activeVariantKey,
         editingContent,
+        gzhTheme,
       })
       window.localStorage.setItem(ARTICLE_CREATE_DRAFT_KEY, JSON.stringify(draft))
       setDraftStatus('saved')
@@ -533,6 +645,7 @@ export default function ArticleCreate() {
     autoGenerateInlineImages,
     contentVariants,
     editingContent,
+    gzhTheme,
     generateCoverImage,
     generatedContent,
     generatedTitles,
@@ -543,6 +656,115 @@ export default function ArticleCreate() {
     writingStyle,
   ])
 
+  useEffect(() => {
+    if (!isRestoringDraft.current || !isEditMode || !editArticleId || !generatedContent) return
+
+    const snapshot = createServerDraftSnapshot({
+      topic,
+      title: generatedContent.title,
+      summary: generatedContent.summary || '',
+      content: editingContent,
+      sourceUrl: articleSourceUrl,
+      coverImageUrl,
+      gzhTheme,
+    })
+    const fingerprint = buildServerDraftFingerprint(snapshot)
+    currentServerDraftFingerprintRef.current = fingerprint
+
+    if (!lastServerDraftFingerprintRef.current && !restoredServerBackupPendingRef.current) {
+      lastServerDraftFingerprintRef.current = fingerprint
+      setServerSaveStatus('saved')
+      return
+    }
+    if (lastServerDraftFingerprintRef.current === fingerprint) return
+
+    setServerSaveStatus('dirty')
+    const backupKey = `${SERVER_EDIT_BACKUP_KEY_PREFIX}${editArticleId}`
+    try {
+      window.localStorage.setItem(
+        backupKey,
+        JSON.stringify(createServerEditBackup({ articleId: editArticleId, ...snapshot })),
+      )
+    } catch {
+      // localStorage 不可用时仍继续尝试服务端保存
+    }
+
+    const timer = window.setTimeout(() => {
+      void enqueueServerUpdate(async () => {
+        if (currentServerDraftFingerprintRef.current !== fingerprint) return
+        setServerSaveStatus('saving')
+        try {
+          await updateArticle(editArticleId, {
+            title: snapshot.title,
+            content: snapshot.content,
+            summary: snapshot.summary,
+            source_topic: snapshot.topic.trim(),
+            source_url: snapshot.sourceUrl.trim(),
+            cover_image_url: snapshot.coverImageUrl,
+            gzh_theme: snapshot.gzhTheme,
+          })
+          if (currentServerDraftFingerprintRef.current !== fingerprint) return
+          lastServerDraftFingerprintRef.current = fingerprint
+          restoredServerBackupPendingRef.current = false
+          const savedAt = new Date().toISOString()
+          setServerSaveStatus('saved')
+          setServerSavedAt(savedAt)
+          try { window.localStorage.removeItem(backupKey) } catch { /* ignore */ }
+        } catch {
+          if (currentServerDraftFingerprintRef.current === fingerprint) {
+            setServerSaveStatus('error')
+          }
+        }
+      })
+    }, 1000)
+
+    return () => window.clearTimeout(timer)
+  }, [
+    articleSourceUrl,
+    coverImageUrl,
+    editArticleId,
+    editingContent,
+    generatedContent,
+    gzhTheme,
+    isEditMode,
+    topic,
+  ])
+
+  useEffect(() => {
+    const hasUnsavedServerChanges = isEditMode
+      && (serverSaveStatus === 'dirty' || serverSaveStatus === 'saving' || serverSaveStatus === 'error')
+    if (!hasUnsavedServerChanges) return
+
+    const handleBeforeUnload = (event: BeforeUnloadEvent) => {
+      if (allowNavigationRef.current) return
+      event.preventDefault()
+      event.returnValue = ''
+    }
+    const handleInternalNavigation = (event: MouseEvent) => {
+      if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
+      const target = event.target
+      if (!(target instanceof Element)) return
+      const anchor = target.closest<HTMLAnchorElement>('a[href]')
+      if (!anchor || anchor.target === '_blank' || anchor.hasAttribute('download')) return
+      const destination = new URL(anchor.href, window.location.href)
+      if (destination.origin !== window.location.origin || destination.href === window.location.href) return
+      if (window.confirm('当前修改尚未保存，确定离开写作台吗？')) {
+        allowNavigationRef.current = true
+        window.setTimeout(() => { allowNavigationRef.current = false }, 0)
+        return
+      }
+      event.preventDefault()
+      event.stopPropagation()
+    }
+
+    window.addEventListener('beforeunload', handleBeforeUnload)
+    document.addEventListener('click', handleInternalNavigation, true)
+    return () => {
+      window.removeEventListener('beforeunload', handleBeforeUnload)
+      document.removeEventListener('click', handleInternalNavigation, true)
+    }
+  }, [isEditMode, serverSaveStatus])
+
   const loadArticle = async (articleId: number) => {
     try {
       const response = await apiFetch(`${API_URL}/api/articles/${articleId}`)
@@ -551,27 +773,71 @@ export default function ArticleCreate() {
       }
 
       const article = await response.json()
-      setTopic(article.title)
-      setEditingContent(prepareContentForEditor(article.content || '', 'rich'))
-      let summary = article.summary || ''
-      if (summary.includes('点击查看原文') || summary.includes('http')) {
-        summary = article.content ? article.content.substring(0, 200).replace(/[#*\n]/g, ' ') + '...' : ''
+      const backupKey = `${SERVER_EDIT_BACKUP_KEY_PREFIX}${articleId}`
+      const backup = parseServerEditBackup(window.localStorage.getItem(backupKey), articleId)
+      const backupTimestamp = backup?.savedAt ? Date.parse(backup.savedAt) : Number.NaN
+      const serverTimestamp = article.updated_at ? Date.parse(article.updated_at) : Number.NaN
+      const shouldRestoreBackup = Boolean(
+        backup
+        && Number.isFinite(backupTimestamp)
+        && (!Number.isFinite(serverTimestamp) || backupTimestamp > serverTimestamp),
+      )
+
+      let summary = shouldRestoreBackup ? backup!.summary : (article.summary || '')
+      const serverContent = article.content || ''
+      if (!shouldRestoreBackup && (summary.includes('点击查看原文') || summary.includes('http'))) {
+        summary = serverContent ? serverContent.substring(0, 200).replace(/[#*\n]/g, ' ') + '...' : ''
       }
+
+      const loadedTopic = shouldRestoreBackup ? backup!.topic : (article.source_topic || article.title)
+      const loadedSourceUrl = shouldRestoreBackup
+        ? backup!.sourceUrl
+        : (typeof article.source_url === 'string' ? article.source_url : '')
+      const loadedEditorContent = shouldRestoreBackup
+        ? backup!.content
+        : prepareContentForEditor(serverContent, 'rich')
+      const loadedTitle = shouldRestoreBackup ? backup!.title : article.title
+      const loadedTheme = shouldRestoreBackup
+        ? backup!.gzhTheme
+        : (typeof article.gzh_theme === 'string' && article.gzh_theme.trim() ? article.gzh_theme.trim() : 'moyu-green')
+      const loadedCover = shouldRestoreBackup ? backup!.coverImageUrl : (article.cover_image_url || '')
       const loadedContent: GeneratedContentState = {
-        title: article.title,
-        content: article.content,
+        title: loadedTitle,
+        content: loadedEditorContent,
         summary,
-        qualityScore: article.quality_score || 85,
+        qualityScore: typeof article.quality_score === 'number' ? article.quality_score : 0,
       }
+      const fingerprint = buildServerDraftFingerprint(createServerDraftSnapshot({
+        topic: loadedTopic,
+        title: loadedTitle,
+        summary,
+        content: loadedEditorContent,
+        sourceUrl: loadedSourceUrl,
+        coverImageUrl: loadedCover,
+        gzhTheme: loadedTheme,
+      }))
+
+      setTopic(loadedTopic)
+      setArticleSourceUrl(loadedSourceUrl)
+      setEditingContent(loadedEditorContent)
       setGeneratedContent(loadedContent)
       setContentVariants([{ key: 'A', ...loadedContent }])
       setActiveVariantKey('A')
-      setSelectedTitleCandidates([article.title])
+      setSelectedTitleCandidates([loadedTitle])
       setActiveTitleScore(null)
       setQualityCheck(null)
-      setCoverImageUrl(article.cover_image_url || '')
+      setCoverImageUrl(loadedCover)
+      setGzhTheme(loadedTheme)
+      try { window.localStorage.setItem('article-create:gzh-theme', loadedTheme) } catch { /* ignore */ }
+      lastServerDraftFingerprintRef.current = shouldRestoreBackup ? '' : fingerprint
+      currentServerDraftFingerprintRef.current = fingerprint
+      restoredServerBackupPendingRef.current = shouldRestoreBackup
+      setServerSaveStatus(shouldRestoreBackup ? 'dirty' : 'saved')
+      setServerSavedAt(shouldRestoreBackup ? backup!.savedAt : (article.updated_at || ''))
       setStep('preview')
-      setPageFeedback(null)
+      setPageFeedback(shouldRestoreBackup
+        ? { tone: 'info', message: '检测到比服务器更新的本地备份，已恢复并等待自动保存。' }
+        : null)
     } catch (error) {
       const message = error instanceof Error ? error.message : '文章加载失败'
       console.error('加载文章失败:', error)
@@ -611,7 +877,7 @@ export default function ArticleCreate() {
       title,
       summary,
       content: contentText,
-      qualityScore: Math.round(payload?.quality_score || 85),
+      qualityScore: typeof payload?.quality_score === 'number' ? Math.round(payload.quality_score) : 0,
     }
   }
 
@@ -636,26 +902,24 @@ export default function ArticleCreate() {
   }
 
   const handleTitleCandidatesToggle = (title: string) => {
+    // 单选语义：勾新的直接替换旧的，取消勾选清空
     setSelectedTitleCandidates((prev) => {
       if (prev.includes(title)) {
-        return prev.filter((item) => item !== title)
+        return []
       }
-      if (prev.length >= 2) {
-        return [...prev.slice(1), title]
-      }
-      return [...prev, title]
+      return [title]
     })
   }
 
   const generateContentFromCandidates = async () => {
-    const targets = selectedTitleCandidates.slice(0, 2)
+    const targets = selectedTitleCandidates.slice(0, 1)
     if (targets.length === 0) {
       setPageFeedback({ tone: 'error', message: '请先选择至少一个标题。' })
       return
     }
 
     setIsGenerating(true)
-    setPageFeedback({ tone: 'info', message: targets.length === 1 ? '正在生成正文…' : '正在并行生成 A/B 两个正文版本…' })
+    setPageFeedback({ tone: 'info', message: '正在生成正文…' })
     setQualityCheck(null)
 
     try {
@@ -666,21 +930,40 @@ export default function ArticleCreate() {
       }
 
       const runtimeConfig = getAIRuntimeConfig()
-      const settled = await Promise.allSettled(
-        targets.map((title) => generateContent(topic, title, writingStyle, 'medium', aiModel, runtimeConfig))
-      )
+      const context = {
+        audience: '希望通过阅读获得清晰判断和可执行方法的成年人',
+        goal: '提供可复盘的信息增量、观点边界和当日可执行动作',
+        source_material: newsSource?.title ? `已知来源标题：${newsSource.title}` : undefined,
+        source_url: articleSourceUrl || undefined,
+      }
+      const settled: Array<PromiseSettledResult<any>> = []
+      for (const title of targets) {
+        try {
+          const payload = await generateContent(
+            topic,
+            title,
+            writingStyle,
+            'medium',
+            aiModel,
+            runtimeConfig,
+            context,
+          )
+          settled.push({ status: 'fulfilled', value: payload })
+        } catch (error) {
+          settled.push({ status: 'rejected', reason: error })
+        }
+      }
 
       const variants: ContentVariant[] = []
       const failures: string[] = []
 
       settled.forEach((result, index) => {
-        const variantKey: 'A' | 'B' = index === 0 ? 'A' : 'B'
         const title = targets[index]
 
         if (result.status === 'fulfilled') {
-          variants.push(buildVariant(variantKey, title, result.value))
+          variants.push(buildVariant('A', title, result.value))
         } else {
-          failures.push(`${variantKey}版《${title}》生成失败`)
+          failures.push(`《${title}》生成失败`)
         }
       })
 
@@ -698,7 +981,7 @@ export default function ArticleCreate() {
           action: 'retry-content',
         })
       } else {
-        setPageFeedback({ tone: 'success', message: targets.length === 1 ? '正文已生成，可以继续编辑。' : 'A/B 正文已生成，可以切换对比。' })
+        setPageFeedback({ tone: 'success', message: '正文已生成，可以继续编辑。' })
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : '生成内容失败，请检查AI配置后重试'
@@ -815,43 +1098,19 @@ export default function ArticleCreate() {
     })
   }
 
-  const resolveAdaptiveMaxImages = (content: string) => {
-    const plainTextLength = toPlainText(content).length
-    if (plainTextLength < 1200) {
-      return 3
-    }
-    if (plainTextLength < 2200) {
-      return 4
-    }
-    if (plainTextLength < 3400) {
-      return 5
-    }
-    if (plainTextLength < 4800) {
-      return 6
-    }
-    return 7
-  }
+  const resolveAdaptiveMaxImages = (content: string) =>
+    resolveAdaptiveMaxImagesByLength(toPlainText(content).length)
 
-  const buildComplianceGateMessage = (result: PublishComplianceResult) => {
-    const blocks = result.blocking_issues.map((item) => `- ${item}`).join('\n')
-    const required = result.required_qualifications.length > 0
-      ? `\n需补充资质：\n${result.required_qualifications.map((item) => `- ${item}`).join('\n')}`
-      : ''
-    const warningText = result.warnings.length > 0
-      ? `\n预警信息：\n${result.warnings.map((item) => `- ${item}`).join('\n')}`
-      : ''
-    return `推草稿前资质闸门已拦截：\n${blocks}${required}${warningText}`
-  }
-
-  const autoGenerateImagesForArticle = async (articleId: number, fallbackContent: string) => {
+  const autoGenerateImagesForArticle = async (articleId: number, fallbackContent: string): Promise<{ content: string; coverImageUrl: string }> => {
     setIsAutoGeneratingImages(true)
     const adaptiveMaxImages = resolveAdaptiveMaxImages(fallbackContent)
     try {
       const imageResult = await generateArticleImages(articleId, {
-        style: 'realistic',
+        style: 'auto',
         max_images: adaptiveMaxImages,
         language: 'zh',
         auto_insert: true,
+        provider: getSelectedImageProvider(),
       })
 
       const successCount = imageResult?.success_count ?? 0
@@ -868,8 +1127,11 @@ export default function ArticleCreate() {
 
       handleContentChange(latestContent)
 
-      if (latestArticle?.cover_image_url) {
-        setCoverImageUrl(latestArticle.cover_image_url)
+      const latestCoverImageUrl = typeof latestArticle?.cover_image_url === 'string'
+        ? latestArticle.cover_image_url
+        : coverImageUrl
+      if (latestCoverImageUrl) {
+        setCoverImageUrl(latestCoverImageUrl)
       }
 
       setQualityCheck((prev) => {
@@ -894,7 +1156,7 @@ export default function ArticleCreate() {
         }
       )
 
-      return latestContent
+      return { content: latestContent, coverImageUrl: latestCoverImageUrl }
     } catch (error: unknown) {
       emitTrackingEvent(
         'autoGenerateImagesForArticle_failure',
@@ -934,8 +1196,8 @@ export default function ArticleCreate() {
       blocking.push('标题不能为空')
     }
 
-    if (contentLength < 300) {
-      blocking.push('正文内容过短（少于300字），建议补充后再推草稿')
+    if (contentLength < 280) {
+      blocking.push('正文内容过短（少于280字），建议补充后再推草稿')
     }
 
     if (titleLength > 35 || titleLength < 10) {
@@ -1131,7 +1393,7 @@ export default function ArticleCreate() {
       handleTitleChange(optimized.title)
       setSelectedTitleCandidates((prev) => {
         const merged = Array.from(new Set([optimized.title, ...prev]))
-        return merged.slice(0, 2)
+        return merged.slice(0, 1)
       })
       setActiveTitleScore(scoreMap[optimized.title] || null)
 
@@ -1160,6 +1422,19 @@ export default function ArticleCreate() {
 
       const formatResult = analyzeContentFormat(latestTitle, latestSummary, latestContent)
 
+      let contentQuality: ArticleQualityReport | null = null
+      try {
+        contentQuality = await checkArticleQuality({
+          title: latestTitle,
+          summary: latestSummary,
+          content: latestContent,
+          source_url: articleSourceUrl || undefined,
+        })
+        formatResult.warnings.push(...contentQuality.warnings)
+      } catch {
+        formatResult.blocking.push('内容价值检测服务暂不可用，已阻止推送以避免低质量内容绕过')
+      }
+
       let sensitiveCount = 0
       let sensitiveMatches: SensitiveWordMatch[] = []
       let filteredContent: string | undefined
@@ -1185,7 +1460,10 @@ export default function ArticleCreate() {
         }
       }
 
-      const blockingIssues = [...formatResult.blocking]
+      const blockingIssues = [
+        ...formatResult.blocking,
+        ...(contentQuality?.blocking_issues || []),
+      ]
       if (hasSensitive) {
         blockingIssues.push(`检测到 ${sensitiveCount} 处敏感词，需处理后再推草稿`)
       }
@@ -1198,7 +1476,8 @@ export default function ArticleCreate() {
         sensitiveCount,
         sensitiveMatches,
         filteredContent,
-        formatWarnings: formatResult.warnings,
+        contentQuality,
+        formatWarnings: Array.from(new Set(formatResult.warnings)),
         blockingIssues,
       }
 
@@ -1322,9 +1601,11 @@ export default function ArticleCreate() {
         throw new Error('AI 未返回有效标题，请调整主题后重试')
       }
       setGeneratedTitles(normalizedTitles)
-      setSelectedTitleCandidates(normalizedTitles.slice(0, 2).map((item) => item.title))
+      // 默认只选第一个（最高分/最靠前）：推理网关单次生成 1~3 分钟，
+      // A/B 双版顺序生成等于双倍等待；需要对比时用户可再勾选第二个。
+      setSelectedTitleCandidates(normalizedTitles.slice(0, 1).map((item) => item.title))
       setStep('titles')
-      setPageFeedback({ tone: 'success', message: `已生成 ${normalizedTitles.length} 个标题，默认选择前两个用于 A/B 对比。` })
+      setPageFeedback({ tone: 'success', message: `已生成 ${normalizedTitles.length} 个标题，默认选中第一个；如需 A/B 对比可再勾选一个。` })
     } catch (error) {
       const message = error instanceof Error ? error.message : '生成标题失败'
       setPageFeedback({ tone: 'error', message, action: 'retry-titles' })
@@ -1343,23 +1624,38 @@ export default function ArticleCreate() {
     }
 
     const draftContent = contentOverride ?? editingContent
-
-    const summary = sanitizeSummary(
-      generatedContent.summary || '',
-      draftContent,
-      topic
-    )
+    const snapshot = createServerDraftSnapshot({
+      topic,
+      title: generatedContent.title,
+      summary: generatedContent.summary || '',
+      content: draftContent,
+      sourceUrl: articleSourceUrl,
+      coverImageUrl,
+      gzhTheme,
+    })
     // status / quality_check_* / wechat_draft_id 为服务端字段，禁止浏览器写入（extra=forbid）
 
     if (isEditMode && editArticleId) {
-      await updateArticle(editArticleId, {
-        title: generatedContent.title,
-        content: draftContent,
-        summary,
-        cover_image_url: coverImageUrl,
-        image_provider: getSelectedImageProvider(),
-        image_style: 'professional',
+      await enqueueServerUpdate(async () => {
+        await updateArticle(editArticleId, {
+          title: snapshot.title,
+          content: snapshot.content,
+          summary: snapshot.summary,
+          source_topic: snapshot.topic.trim(),
+          source_url: snapshot.sourceUrl.trim(),
+          cover_image_url: snapshot.coverImageUrl,
+          image_provider: getSelectedImageProvider(),
+          image_style: 'auto',
+          gzh_theme: snapshot.gzhTheme,
+        })
       })
+      const fingerprint = buildServerDraftFingerprint(snapshot)
+      lastServerDraftFingerprintRef.current = fingerprint
+      currentServerDraftFingerprintRef.current = fingerprint
+      restoredServerBackupPendingRef.current = false
+      setServerSaveStatus('saved')
+      setServerSavedAt(new Date().toISOString())
+      try { window.localStorage.removeItem(`${SERVER_EDIT_BACKUP_KEY_PREFIX}${editArticleId}`) } catch { /* ignore */ }
 
       window.localStorage.removeItem(ARTICLE_CREATE_DRAFT_KEY)
       setDraftStatus('idle')
@@ -1371,16 +1667,25 @@ export default function ArticleCreate() {
     }
 
     const article = await createArticle({
-      title: generatedContent.title,
-      content: draftContent,
-      summary,
+      title: snapshot.title,
+      content: snapshot.content,
+      summary: snapshot.summary,
+      source_topic: snapshot.topic.trim() || undefined,
+      source_url: snapshot.sourceUrl.trim() || undefined,
       generate_cover_image: generateCoverImage,
       image_provider: getSelectedImageProvider(),
-      image_style: 'professional',
+      image_style: 'auto',
+      gzh_theme: snapshot.gzhTheme,
     })
 
     setEditArticleId(article.id)
     setIsEditMode(true)
+    const fingerprint = buildServerDraftFingerprint(snapshot)
+    lastServerDraftFingerprintRef.current = fingerprint
+    currentServerDraftFingerprintRef.current = fingerprint
+    restoredServerBackupPendingRef.current = false
+    setServerSaveStatus('saved')
+    setServerSavedAt(new Date().toISOString())
 
     window.localStorage.removeItem(ARTICLE_CREATE_DRAFT_KEY)
     setDraftStatus('idle')
@@ -1397,6 +1702,7 @@ export default function ArticleCreate() {
     try {
       await persistDraft(false)
     } catch (error: any) {
+      if (isEditMode) setServerSaveStatus('error')
       setPageFeedback({ tone: 'error', message: `保存失败：${error?.message || '未知错误'}` })
     } finally {
       setIsSaving(false)
@@ -1498,7 +1804,8 @@ export default function ArticleCreate() {
 
       if (autoGenerateInlineImages && !hasInlineImage(contentForPublish)) {
         try {
-          contentForPublish = await autoGenerateImagesForArticle(articleId, contentForPublish)
+          const generatedImages = await autoGenerateImagesForArticle(articleId, contentForPublish)
+          contentForPublish = generatedImages.content
         } catch (error: unknown) {
           const errorMessage = getErrorMessage(error, '未知错误')
           const proceedWithoutImages = confirm(
@@ -1622,13 +1929,7 @@ export default function ArticleCreate() {
         }
       }
 
-      const result = await publishToWechat({
-        title: generatedContent.title,
-        content: contentForPublish,
-        digest: summaryForPublish,
-        cover_image_url: coverImageUrl,
-        theme: gzhTheme,
-      })
+      const result = await publishArticleToWechatDraft(articleId, gzhTheme)
 
       if (!result.success) {
         emitTrackingEvent(
@@ -1648,7 +1949,7 @@ export default function ArticleCreate() {
         return
       }
 
-      // wechat_draft_id 由 /api/wechat/publish 服务端回写，勿再经 updateArticle 提交
+      // wechat_draft_id 由按文章 ID 发布接口回写，勿再经 updateArticle 提交
       emitTrackingEvent(
         'handlePublish_success',
         {
@@ -1780,7 +2081,7 @@ export default function ArticleCreate() {
 
   const activeProvider = aiProviders.find((item) => item.provider === aiProvider)
   const activeProviderLabel = activeProvider?.name || aiProvider || '未选择提供商'
-  const activeModelLabel = aiModel.trim() || activeProvider?.model || '默认模型'
+  const activeModelLabel = (aiModel.trim() || activeProvider?.model || '默认模型').split('[', 1)[0].trim()
   const activeStyle = writingStyles.find((style) => style.id === writingStyle)
   const activeImageProvider = getSelectedImageProvider()
   const activeImageProviderLabel = imageProviders.find((provider) => provider.provider_type === activeImageProvider)?.name || activeImageProvider
@@ -1943,6 +2244,24 @@ export default function ArticleCreate() {
                     {draftStatus === 'restored' ? '已恢复本地草稿' : getDraftAgeLabel(draftSavedAt)}
                   </p>
                 )}
+                {isEditMode && serverSaveStatus !== 'idle' && (
+                  <p
+                    className={`mt-0.5 flex items-center gap-1 text-[11px] ${
+                      serverSaveStatus === 'error'
+                        ? 'text-rose-600'
+                        : serverSaveStatus === 'dirty' || serverSaveStatus === 'saving'
+                          ? 'text-amber-600'
+                          : 'text-slate-500'
+                    }`}
+                    aria-live="polite"
+                  >
+                    {serverSaveStatus === 'saving' ? <Loader2 className="h-3 w-3 animate-spin" /> : <Clock3 className="h-3 w-3" />}
+                    {serverSaveStatus === 'dirty' && '有未保存修改'}
+                    {serverSaveStatus === 'saving' && '正在自动保存'}
+                    {serverSaveStatus === 'error' && '自动保存失败，本地备份已保留'}
+                    {serverSaveStatus === 'saved' && (serverSavedAt ? getDraftAgeLabel(serverSavedAt) : '已保存')}
+                  </p>
+                )}
               </div>
             </div>
 
@@ -1952,7 +2271,7 @@ export default function ArticleCreate() {
                 onClick={() => toggleFocusMode()}
                 className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-2 text-sm font-medium transition-colors ${
                   focusMode
-                    ? 'bg-violet-600 text-white hover:bg-violet-700'
+                    ? 'bg-night text-white hover:bg-night/90'
                     : 'text-slate-600 hover:bg-slate-100'
                 }`}
                 title={focusMode ? '退出专注模式 (Esc / Ctrl+.)' : '专注模式 (Ctrl+.)'}
@@ -1985,7 +2304,7 @@ export default function ArticleCreate() {
                     type="button"
                     onClick={handleAutoGenerateImages}
                     disabled={isSaving || isDeleting || isQualityChecking || isAutoGeneratingImages}
-                    className="inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-sm font-medium text-violet-700 transition-colors hover:bg-violet-50 disabled:opacity-50"
+                    className="inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-sm font-medium text-night transition-colors hover:bg-brand-soft disabled:opacity-50"
                   >
                     {isAutoGeneratingImages ? <Loader2 className="h-4 w-4 animate-spin" /> : <ImageIcon className="h-4 w-4" />}
                     <span className="hidden lg:inline">{isAutoGeneratingImages ? '配图中' : '自动配图'}</span>
@@ -2003,7 +2322,7 @@ export default function ArticleCreate() {
                     type="button"
                     onClick={handlePublish}
                     disabled={isSaving || isDeleting}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-violet-600 px-3.5 py-2 text-sm font-semibold text-white shadow-sm shadow-violet-600/20 transition-colors hover:bg-violet-700 disabled:opacity-50"
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-night px-3.5 py-2 text-sm font-semibold text-white shadow-sm shadow-night/20 transition-colors hover:bg-night/90 disabled:opacity-50"
                   >
                     <Send className="h-4 w-4" />
                     推微信草稿
@@ -2030,7 +2349,7 @@ export default function ArticleCreate() {
                     <Trash2 className="h-4 w-4" /> {editArticleId ? '删除草稿' : '清空内容'}
                   </button>
                   {step === 'preview' && (
-                    <button type="button" className="flex w-full items-center gap-2 px-3 py-2.5 text-left text-sm text-violet-700 hover:bg-violet-50" onClick={() => { setMobileMoreOpen(false); void handleAutoGenerateImages() }}>
+                    <button type="button" className="flex w-full items-center gap-2 px-3 py-2.5 text-left text-sm text-night hover:bg-brand-soft" onClick={() => { setMobileMoreOpen(false); void handleAutoGenerateImages() }}>
                       <ImageIcon className="h-4 w-4" /> 自动配图
                     </button>
                   )}
@@ -2088,7 +2407,7 @@ export default function ArticleCreate() {
               return (
                 <div key={s.id} className="flex items-center">
                   <div className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-medium transition-all ${
-                    isActive ? 'bg-violet-500 text-white' :
+                    isActive ? 'bg-night text-white' :
                     isCompleted ? 'bg-emerald-500 text-white' : 'bg-slate-100 text-slate-400'
                   }`}>
                     {isCompleted && <Check className="w-3.5 h-3.5" />}
@@ -2109,7 +2428,7 @@ export default function ArticleCreate() {
             <section className="rounded-xl border border-slate-200 bg-white p-5 sm:p-6">
               <div className="flex items-start justify-between gap-4">
                 <div className="flex min-w-0 items-center gap-3">
-                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-blue-600">
+                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-night">
                     <Type className="h-4 w-4 text-white" />
                   </div>
                   <div>
@@ -2153,7 +2472,7 @@ export default function ArticleCreate() {
                   type="button"
                   onClick={handleGenerateTitles}
                   disabled={isGenerating || !topic.trim()}
-                  className="flex min-h-10 items-center justify-center gap-2 rounded-lg bg-blue-600 px-5 py-2.5 text-sm font-medium text-white transition-colors hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
+                  className="flex min-h-10 items-center justify-center gap-2 rounded-lg bg-night px-5 py-2.5 text-sm font-medium text-white transition-colors hover:bg-night/90 disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   {isGenerating ? (
                     <><Loader2 className="h-4 w-4 animate-spin" /> 正在生成标题</>
@@ -2169,6 +2488,9 @@ export default function ArticleCreate() {
                 aiProviders={aiProviders}
                 aiProvider={aiProvider}
                 aiModel={aiModel}
+                modelOptions={aiModelOptions}
+                modelsLoading={aiModelsLoading}
+                modelsError={aiModelsError}
                 writingStyle={writingStyle}
                 writingStyles={writingStyles}
                 onProviderChange={handleAiProviderChange}
@@ -2192,8 +2514,8 @@ export default function ArticleCreate() {
                 </label>
                 <label className="mt-2 flex cursor-pointer items-start justify-between gap-4 rounded-lg bg-slate-50 px-3 py-3">
                   <span>
-                    <span className="block text-sm font-medium text-slate-800">推草稿前补正文配图</span>
-                    <span className="mt-0.5 block text-xs text-slate-500">正文无图时自动生成，失败后可选择无图推草稿。</span>
+                    <span className="block text-sm font-medium text-slate-800">推草稿前补正文配图（封面+3）</span>
+                    <span className="mt-0.5 block text-xs text-slate-500">无图时自动生成：总模型 / 自测 / 对照；失败后可选择无图推草稿。</span>
                   </span>
                   <input
                     type="checkbox"
@@ -2235,12 +2557,12 @@ export default function ArticleCreate() {
           <div className="bg-white rounded-2xl border border-slate-200 p-5">
             <div className="flex items-center justify-between mb-4">
               <div className="flex items-center gap-3">
-                <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-violet-500 to-purple-600 flex items-center justify-center">
+                <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-night to-night-elevated flex items-center justify-center">
                   <FileText className="w-4 h-4 text-white" />
                 </div>
                 <div>
                   <h3 className="font-medium text-slate-900">选择标题</h3>
-                  <p className="text-xs text-slate-500">可勾选 1~2 个标题，生成单篇或 A/B 双版本</p>
+                  <p className="text-xs text-slate-500">勾选一个标题生成正文</p>
                 </div>
               </div>
               <div className="flex items-center gap-2">
@@ -2255,7 +2577,7 @@ export default function ArticleCreate() {
                 <button
                   onClick={handleGenerateTitles}
                   disabled={isGenerating}
-                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm text-violet-600 bg-violet-50 hover:bg-violet-100 disabled:opacity-50"
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm text-night bg-brand-soft hover:bg-brand-muted disabled:opacity-50"
                 >
                   {isGenerating ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
                   重新生成
@@ -2271,7 +2593,7 @@ export default function ArticleCreate() {
                 已选择 {selectedTitleCandidates.length} / 2
               </span>
               {selectedTitleCandidates.map((title, index) => (
-                <span key={title} className="px-2 py-0.5 rounded-md bg-violet-50 text-violet-600">
+                <span key={title} className="px-2 py-0.5 rounded-md bg-brand-soft text-night">
                   {index === 0 ? 'A' : 'B'} · {title}
                 </span>
               ))}
@@ -2285,22 +2607,22 @@ export default function ArticleCreate() {
                   disabled={isGenerating}
                   className={`group w-full p-4 rounded-xl border transition-all text-left ${
                     selectedTitleCandidates.includes(item.title)
-                      ? 'border-violet-300 bg-violet-50/50'
-                      : 'border-slate-100 hover:border-violet-300 hover:bg-violet-50/50'
+                      ? 'border-night/30 bg-brand-soft/50'
+                      : 'border-slate-100 hover:border-night/30 hover:bg-brand-soft/50'
                   }`}
                 >
                   <div className="flex items-center gap-3">
-                    <div className="w-7 h-7 rounded-lg bg-violet-100 text-violet-600 flex items-center justify-center font-medium text-sm">
+                    <div className="w-7 h-7 rounded-lg bg-brand-muted text-night flex items-center justify-center font-medium text-sm">
                       {index + 1}
                     </div>
                     <div className="flex-1 min-w-0">
-                      <h4 className="text-sm font-medium text-slate-900 group-hover:text-violet-600 truncate">
+                      <h4 className="text-sm font-medium text-slate-900 group-hover:text-night truncate">
                         {item.title}
                       </h4>
                       <p className="text-xs text-slate-500 mt-0.5 truncate">{item.reason}</p>
                     </div>
                     {selectedTitleCandidates.includes(item.title) && (
-                      <div className="px-2 py-1 rounded-md text-xs font-medium bg-violet-100 text-violet-700">
+                      <div className="px-2 py-1 rounded-md text-xs font-medium bg-brand-muted text-night">
                         {selectedTitleCandidates.indexOf(item.title) === 0 ? 'A' : 'B'}
                       </div>
                     )}
@@ -2311,7 +2633,7 @@ export default function ArticleCreate() {
                     }`}>
                       {item.score}分
                     </div>
-                    <ChevronRight className="w-4 h-4 text-slate-300 group-hover:text-violet-500 transition-colors" />
+                    <ChevronRight className="w-4 h-4 text-slate-300 group-hover:text-star-trail transition-colors" />
                   </div>
                 </button>
               ))}
@@ -2321,7 +2643,7 @@ export default function ArticleCreate() {
               <button
                 onClick={generateContentFromCandidates}
                 disabled={isGenerating || selectedTitleCandidates.length === 0}
-                className="flex items-center gap-2 px-5 py-2.5 rounded-xl bg-gradient-to-r from-violet-500 to-purple-600 text-white text-sm font-medium hover:opacity-90 disabled:opacity-50"
+                className="flex items-center gap-2 px-5 py-2.5 rounded-xl bg-gradient-to-r from-night to-night-elevated text-white text-sm font-medium hover:opacity-90 disabled:opacity-50"
               >
                 {isGenerating ? (
                   <>
@@ -2331,7 +2653,7 @@ export default function ArticleCreate() {
                 ) : (
                   <>
                     <Wand2 className="w-4 h-4" />
-                    {selectedTitleCandidates.length === 1 ? '生成正文' : '生成 A/B 双版本'}
+                    生成正文
                   </>
                 )}
               </button>
@@ -2346,12 +2668,12 @@ export default function ArticleCreate() {
               <section
                 data-workbench-target="title"
                 className={`rounded-2xl border border-slate-200/90 bg-white p-4 shadow-sm sm:p-5 transition-shadow ${
-                  highlightTarget === 'title' ? 'ring-2 ring-violet-400 shadow-violet-100' : ''
+                  highlightTarget === 'title' ? 'ring-2 ring-starlight/50 shadow-night/10' : ''
                 }`}
               >
                 <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
-                    <FileText className="h-4 w-4 text-violet-500" />
+                    <FileText className="h-4 w-4 text-star-trail" />
                     <label className="text-sm font-medium text-slate-700">文章标题</label>
                     <span className={`text-[11px] ${
                       titleLimit.tone === 'over' ? 'font-medium text-rose-600' :
@@ -2374,7 +2696,7 @@ export default function ArticleCreate() {
                       type="button"
                       onClick={handleOptimizeCurrentTitle}
                       disabled={isScoringTitle}
-                      className="inline-flex items-center gap-1 rounded-lg bg-violet-50 px-2.5 py-1.5 text-xs font-medium text-violet-700 hover:bg-violet-100 disabled:opacity-50"
+                      className="inline-flex items-center gap-1 rounded-lg bg-brand-soft px-2.5 py-1.5 text-xs font-medium text-night hover:bg-brand-muted disabled:opacity-50"
                     >
                       {isScoringTitle ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
                       优化标题
@@ -2389,7 +2711,7 @@ export default function ArticleCreate() {
                   className={`w-full rounded-xl border bg-slate-50/80 px-3.5 py-2.5 text-base font-semibold text-slate-900 transition-colors focus:bg-white focus:outline-none focus:ring-2 sm:text-lg ${
                     titleLimit.tone === 'over'
                       ? 'border-rose-300 focus:border-rose-400 focus:ring-rose-100'
-                      : 'border-slate-200 focus:border-violet-400 focus:ring-violet-100'
+                      : 'border-slate-200 focus:border-night/50 focus:ring-starlight/25'
                   }`}
                 />
                 {titleLimit.tone !== 'ok' && (
@@ -2415,8 +2737,8 @@ export default function ArticleCreate() {
                 )}
 
                 {contentVariants.length > 1 && (
-                  <div className="mt-3 rounded-xl border border-violet-100 bg-violet-50/40 p-2.5">
-                    <div className="mb-1.5 text-[11px] text-violet-700">A/B 版本切换</div>
+                  <div className="mt-3 rounded-xl border border-brand-muted bg-brand-soft/60 p-2.5">
+                    <div className="mb-1.5 text-[11px] text-night">A/B 版本切换</div>
                     <div className="flex flex-wrap gap-1.5">
                       {contentVariants.map((variant) => (
                         <button
@@ -2425,8 +2747,8 @@ export default function ArticleCreate() {
                           onClick={() => handleVariantSwitch(variant.key)}
                           className={`max-w-full truncate rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors ${
                             activeVariantKey === variant.key
-                              ? 'bg-violet-600 text-white'
-                              : 'border border-violet-200 bg-white text-violet-700 hover:bg-violet-50'
+                              ? 'bg-night text-white'
+                              : 'border border-night/20 bg-white text-night hover:bg-brand-soft'
                           }`}
                         >
                           {variant.key} · {variant.title}
@@ -2453,7 +2775,7 @@ export default function ArticleCreate() {
                     data-workbench-target="meta"
                     className={`mt-3 space-y-3 rounded-xl border border-slate-100 bg-slate-50/50 p-3 transition-shadow ${
                       highlightTarget === 'meta' || highlightTarget === 'cover' || highlightTarget === 'images' || highlightTarget === 'summary'
-                        ? 'ring-2 ring-violet-400'
+                        ? 'ring-2 ring-starlight/50'
                         : ''
                     }`}
                   >
@@ -2474,7 +2796,7 @@ export default function ArticleCreate() {
                                   const result = await apiFetch(`${API_URL}/api/articles/${editArticleId}/generate-cover`, {
                                     method: 'POST',
                                     headers: { 'Content-Type': 'application/json' },
-                                    body: JSON.stringify({ topic: generatedContent.title, style: 'professional', provider: getSelectedImageProvider() })
+                                    body: JSON.stringify({ topic: generatedContent.title, style: 'auto', provider: getSelectedImageProvider() })
                                   })
                                   if (result.ok) {
                                     const data = await result.json()
@@ -2490,7 +2812,7 @@ export default function ArticleCreate() {
                                 }
                               }}
                               disabled={isGenerating}
-                              className="inline-flex items-center gap-1 rounded-md bg-violet-50 px-2 py-1 text-[11px] font-medium text-violet-600 hover:bg-violet-100"
+                              className="inline-flex items-center gap-1 rounded-md bg-brand-soft px-2 py-1 text-[11px] font-medium text-night hover:bg-brand-muted"
                             >
                               {isGenerating ? <Loader2 className="h-3 w-3 animate-spin" /> : <RefreshCw className="h-3 w-3" />}
                               重生成
@@ -2526,7 +2848,7 @@ export default function ArticleCreate() {
                           className={`h-28 w-full resize-none rounded-xl border bg-white px-3 py-2 text-sm text-slate-700 focus:outline-none focus:ring-2 ${
                             summaryLimit.tone === 'over'
                               ? 'border-rose-300 focus:border-rose-400 focus:ring-rose-100'
-                              : 'border-slate-200 focus:border-violet-400 focus:ring-violet-100'
+                              : 'border-slate-200 focus:border-night/50 focus:ring-starlight/25'
                           }`}
                         />
                         {summaryLimit.tone !== 'ok' && (
@@ -2541,15 +2863,15 @@ export default function ArticleCreate() {
                         type="checkbox"
                         checked={autoGenerateInlineImages}
                         onChange={(e) => setAutoGenerateInlineImages(e.target.checked)}
-                        className="mt-0.5 h-4 w-4 rounded border-slate-300 text-violet-600"
+                        className="mt-0.5 h-4 w-4 rounded border-slate-300 text-night"
                       />
                       <span>
-                        <span className="font-medium">推草稿前自动补正文配图</span>
-                        <span className="mt-0.5 block text-xs text-slate-500">无图时自动生成封面与段落配图并插入正文</span>
+                        <span className="font-medium">推草稿前自动补正文配图（封面+3）</span>
+                        <span className="mt-0.5 block text-xs text-slate-500">无图时自动生成封面与 3 张正文图（总模型 / 自测 / 对照）</span>
                       </span>
                     </label>
                     {isAutoGeneratingImages && (
-                      <p className="flex items-center gap-1.5 text-xs text-violet-600">
+                      <p className="flex items-center gap-1.5 text-xs text-night">
                         <Loader2 className="h-3.5 w-3.5 animate-spin" />
                         正在自动生成配图…
                       </p>
@@ -2561,12 +2883,12 @@ export default function ArticleCreate() {
               <section
                 data-workbench-target="content"
                 className={`rounded-2xl border border-slate-200/90 bg-white p-4 shadow-sm sm:p-5 transition-shadow ${
-                  highlightTarget === 'content' ? 'ring-2 ring-violet-400 shadow-violet-100' : ''
+                  highlightTarget === 'content' ? 'ring-2 ring-starlight/50 shadow-night/10' : ''
                 }`}
               >
                 <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
-                    <PenTool className="h-4 w-4 text-violet-500" />
+                    <PenTool className="h-4 w-4 text-star-trail" />
                     <label className="text-sm font-medium text-slate-700">正文内容</label>
                     <span className={`text-[11px] ${
                       plainContentLength < WECHAT_BODY_SOFT_MIN || plainContentLength > WECHAT_BODY_SOFT_MAX
@@ -2615,7 +2937,7 @@ export default function ArticleCreate() {
                       onClick={() => setMarkdownSplit((v) => !v)}
                       className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors ${
                         markdownSplit
-                          ? 'bg-violet-100 text-violet-800'
+                          ? 'bg-brand-muted text-night'
                           : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
                       }`}
                     >
@@ -2637,7 +2959,7 @@ export default function ArticleCreate() {
                     <textarea
                       value={editingContent}
                       onChange={(e) => handleContentChange(e.target.value)}
-                      className="min-h-[min(48dvh,480px)] w-full resize-y rounded-xl border border-slate-200 bg-slate-50/80 px-4 py-3 font-mono text-sm leading-7 text-slate-700 focus:border-violet-400 focus:bg-white focus:outline-none focus:ring-2 focus:ring-violet-100 lg:min-h-full"
+                      className="min-h-[min(48dvh,480px)] w-full resize-y rounded-xl border border-slate-200 bg-slate-50/80 px-4 py-3 font-mono text-sm leading-7 text-slate-700 focus:border-night/50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-starlight/25 lg:min-h-full"
                       placeholder="在此编辑 Markdown 正文…"
                     />
                     <div className="min-h-[min(48dvh,480px)] overflow-y-auto rounded-xl border border-slate-200 bg-white px-4 py-3 lg:min-h-full">
@@ -2646,7 +2968,7 @@ export default function ArticleCreate() {
                         实时预览
                       </div>
                       <div
-                        className="text-[15px] leading-7 text-slate-800 [&_a]:text-violet-700 [&_blockquote]:my-2 [&_blockquote]:border-l-2 [&_blockquote]:border-slate-200 [&_blockquote]:bg-slate-50 [&_blockquote]:px-3 [&_blockquote]:py-1 [&_h1]:my-2 [&_h1]:text-xl [&_h1]:font-semibold [&_h2]:my-2 [&_h2]:text-lg [&_h2]:font-semibold [&_h3]:my-2 [&_h3]:text-base [&_h3]:font-semibold [&_img]:my-2 [&_img]:max-w-full [&_img]:rounded [&_li]:my-0.5 [&_ol]:my-2 [&_ol]:list-decimal [&_ol]:pl-5 [&_p]:my-2 [&_ul]:my-2 [&_ul]:list-disc [&_ul]:pl-5"
+                        className="text-[15px] leading-7 text-slate-800 [&_a]:text-night [&_blockquote]:my-2 [&_blockquote]:border-l-2 [&_blockquote]:border-slate-200 [&_blockquote]:bg-slate-50 [&_blockquote]:px-3 [&_blockquote]:py-1 [&_h1]:my-2 [&_h1]:text-xl [&_h1]:font-semibold [&_h2]:my-2 [&_h2]:text-lg [&_h2]:font-semibold [&_h3]:my-2 [&_h3]:text-base [&_h3]:font-semibold [&_img]:my-2 [&_img]:max-w-full [&_img]:rounded [&_li]:my-0.5 [&_ol]:my-2 [&_ol]:list-decimal [&_ol]:pl-5 [&_p]:my-2 [&_ul]:my-2 [&_ul]:list-disc [&_ul]:pl-5"
                         dangerouslySetInnerHTML={{
                           __html: editingContent.trim()
                             ? markdownToEditorHtml(editingContent)
@@ -2659,7 +2981,7 @@ export default function ArticleCreate() {
                   <textarea
                     value={editingContent}
                     onChange={(e) => handleContentChange(e.target.value)}
-                    className="min-h-[min(56dvh,560px)] w-full resize-y rounded-xl border border-slate-200 bg-slate-50/80 px-4 py-3 font-mono text-sm leading-7 text-slate-700 focus:border-violet-400 focus:bg-white focus:outline-none focus:ring-2 focus:ring-violet-100"
+                    className="min-h-[min(56dvh,560px)] w-full resize-y rounded-xl border border-slate-200 bg-slate-50/80 px-4 py-3 font-mono text-sm leading-7 text-slate-700 focus:border-night/50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-starlight/25"
                     placeholder="在此编辑 Markdown 正文…"
                   />
                 )}
@@ -2690,7 +3012,7 @@ export default function ArticleCreate() {
 
             <aside className="min-w-0 space-y-3 lg:sticky lg:top-[4.25rem] lg:max-h-[calc(100dvh-5.5rem)] lg:overflow-y-auto lg:pb-2">
               {generatedContent.qualityScore ? (
-                <section className="rounded-2xl border border-violet-100 bg-gradient-to-br from-violet-50 to-purple-50/80 p-4">
+                <section className="rounded-2xl border border-brand-muted bg-gradient-to-br from-brand-soft to-brand-muted/80 p-4">
                   <div className="flex items-center gap-3">
                     <div className="min-w-[3.25rem] text-center">
                       <div className={`text-3xl font-bold tabular-nums ${getScoreColor(generatedContent.qualityScore)}`}>
@@ -2739,7 +3061,7 @@ export default function ArticleCreate() {
                           <button
                             type="button"
                             onClick={() => focusWorkbenchTarget('content')}
-                            className="min-w-0 break-words text-left text-xs text-slate-800 hover:text-violet-700 hover:underline"
+                            className="min-w-0 break-words text-left text-xs text-slate-800 hover:text-night hover:underline"
                             title="定位到正文"
                           >
                             {item.text}
@@ -2802,14 +3124,21 @@ export default function ArticleCreate() {
                     </p>
                   </div>
 
-                  {qualityCheck.titleScore && (
+                  {(qualityCheck.titleScore || qualityCheck.contentQuality) && (
                     <div className="mt-2 flex flex-wrap gap-1.5 text-[11px]">
-                      <span className="rounded-md border border-slate-200 bg-white px-2 py-0.5 text-slate-700">
-                        标题 {Math.round(qualityCheck.titleScore.score)}
-                      </span>
-                      <span className="rounded-md border border-slate-200 bg-white px-2 py-0.5 text-slate-700">
-                        点击率 {Math.round(qualityCheck.titleScore.click_rate)}%
-                      </span>
+                      {qualityCheck.contentQuality && (
+                        <span className="rounded-md border border-slate-200 bg-white px-2 py-0.5 text-slate-700">
+                          内容价值 {Math.round(qualityCheck.contentQuality.score)}
+                        </span>
+                      )}
+                      {qualityCheck.titleScore && <>
+                        <span className="rounded-md border border-slate-200 bg-white px-2 py-0.5 text-slate-700">
+                          标题 {Math.round(qualityCheck.titleScore.score)}
+                        </span>
+                        <span className="rounded-md border border-slate-200 bg-white px-2 py-0.5 text-slate-700">
+                          点击率 {Math.round(qualityCheck.titleScore.click_rate)}%
+                        </span>
+                      </>}
                     </div>
                   )}
 
@@ -2913,7 +3242,7 @@ export default function ArticleCreate() {
                 <button
                   type="button"
                   onClick={() => setShowWechatPreview((v) => !v)}
-                  className="text-[11px] font-medium text-violet-700 hover:underline"
+                  className="text-[11px] font-medium text-night hover:underline"
                 >
                   {showWechatPreview ? '收起微信预览' : '展开微信预览'}
                 </button>
@@ -2954,6 +3283,11 @@ export default function ArticleCreate() {
                   </li>
                   <li>封面 {coverImageUrl ? '已设置' : '未设置'}</li>
                   <li>自动配图 {autoGenerateInlineImages ? '开启' : '关闭'}</li>
+                  <li>
+                    排版主题{' '}
+                    {gzhThemes.find((item) => item.id === gzhTheme)?.name || gzhTheme}
+                    {themeRendering ? ' · 渲染中' : ''}
+                  </li>
                   <li className="text-slate-400">快捷键 Ctrl/Cmd+S 保存 · Enter 质检</li>
                 </ul>
               </section>
@@ -2987,7 +3321,7 @@ export default function ArticleCreate() {
                 type="button"
                 onClick={handlePublish}
                 disabled={isSaving || isDeleting}
-                className="inline-flex flex-[1.3] items-center justify-center gap-1 rounded-xl bg-violet-600 py-2.5 text-sm font-semibold text-white shadow-sm disabled:opacity-50"
+                className="inline-flex flex-[1.3] items-center justify-center gap-1 rounded-xl bg-night py-2.5 text-sm font-semibold text-white shadow-sm disabled:opacity-50"
               >
                 <Send className="h-4 w-4" />
                 推草稿

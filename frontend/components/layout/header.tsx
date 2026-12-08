@@ -1,15 +1,24 @@
 'use client'
 
 import { useState } from 'react'
-import { Search, Bell, User, Sun, Moon, X } from 'lucide-react'
+import { useRouter } from 'next/navigation'
+import { Search, Bell, User, Sun, Moon, X, LogOut } from 'lucide-react'
 import { useStore } from '@/lib/store'
 import { useThemeStore } from '@/lib/theme-store'
+import { logoutAdmin } from '@/lib/api'
 
-export default function Header() {
+type HeaderProps = {
+  username: string
+}
+
+export default function Header({ username }: HeaderProps) {
   const { notifications, removeNotification } = useStore()
   const { theme, toggleTheme } = useThemeStore()
+  const router = useRouter()
   const [showNotifications, setShowNotifications] = useState(false)
   const [searchQuery, setSearchQuery] = useState('')
+  const [isLoggingOut, setIsLoggingOut] = useState(false)
+  const [logoutError, setLogoutError] = useState('')
 
   const handleSearch = (e: React.FormEvent) => {
     e.preventDefault()
@@ -18,16 +27,29 @@ export default function Header() {
     }
   }
 
+  const handleLogout = async () => {
+    setIsLoggingOut(true)
+    setLogoutError('')
+    try {
+      await logoutAdmin()
+      router.replace('/login')
+      router.refresh()
+    } catch {
+      setLogoutError('退出登录失败，请稍后重试')
+    } finally {
+      setIsLoggingOut(false)
+    }
+  }
+
   return (
-    <header 
+    <header
       className="h-16 border-b flex items-center justify-between px-4 lg:px-6 transition-all duration-300"
       style={{
-        background: 'linear-gradient(90deg, rgba(99, 102, 241, 0.08) 0%, rgba(139, 92, 246, 0.08) 100%)',
+        background: 'linear-gradient(90deg, hsl(var(--brand-soft)) 0%, hsl(var(--background)) 55%, hsl(var(--brand-soft) / 0.5) 100%)',
         backdropFilter: 'blur(20px)',
-        borderColor: 'rgba(99, 102, 241, 0.1)'
+        borderColor: 'hsl(var(--border))',
       }}
     >
-      {/* 搜索框 */}
       <form onSubmit={handleSearch} className="flex-1 max-w-md mx-4 lg:mx-0">
         <div className="relative">
           <Search size={20} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 dark:text-slate-500" />
@@ -36,14 +58,12 @@ export default function Header() {
             placeholder="搜索文章、热点..."
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-white/80 dark:bg-slate-700/80 border border-slate-300 dark:border-slate-600 focus:outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 transition-all text-slate-800 dark:text-slate-200 placeholder-slate-500 dark:placeholder-slate-500"
+            className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-white/80 dark:bg-slate-700/80 border border-slate-300 dark:border-slate-600 focus:outline-none focus:border-night/50 focus:ring-2 focus:ring-starlight/25 transition-all text-slate-800 dark:text-slate-200 placeholder-slate-500 dark:placeholder-slate-500"
           />
         </div>
       </form>
 
-      {/* 右侧操作区 */}
       <div className="flex items-center gap-3">
-        {/* 主题切换 */}
         <button
           onClick={toggleTheme}
           className="p-2.5 rounded-xl hover:bg-white/50 dark:hover:bg-slate-700 transition-colors text-slate-700 dark:text-slate-300 touch-friendly"
@@ -52,7 +72,6 @@ export default function Header() {
           {theme === 'dark' ? <Sun size={22} /> : <Moon size={22} />}
         </button>
 
-        {/* 通知 */}
         <div className="relative">
           <button
             onClick={() => setShowNotifications(!showNotifications)}
@@ -60,13 +79,12 @@ export default function Header() {
           >
             <Bell size={22} />
             {notifications.length > 0 && (
-              <span className="absolute top-1 right-1 w-5 h-5 bg-gradient-to-r from-indigo-600 to-purple-600 text-white text-xs rounded-full flex items-center justify-center font-bold shadow-lg shadow-indigo-500/30">
+              <span className="absolute top-1 right-1 w-5 h-5 bg-night text-starlight text-xs rounded-full flex items-center justify-center font-bold shadow-lg shadow-night/30">
                 {notifications.length}
               </span>
             )}
           </button>
 
-          {/* 通知下拉 */}
           {showNotifications && (
             <div className="absolute right-0 mt-2 w-80 bg-white/95 dark:bg-slate-800/95 backdrop-blur-xl border border-slate-200 dark:border-slate-700 rounded-xl shadow-xl z-50 overflow-hidden">
               <div className="p-3 border-b border-slate-200 dark:border-slate-700 flex items-center justify-between">
@@ -91,7 +109,7 @@ export default function Header() {
                         notification.type === 'success' ? 'bg-emerald-50/50 dark:bg-emerald-500/10' :
                         notification.type === 'error' ? 'bg-red-50/50 dark:bg-red-500/10' :
                         notification.type === 'warning' ? 'bg-amber-50/50 dark:bg-amber-500/10' :
-                        'bg-blue-50/50 dark:bg-blue-500/10'
+                        'bg-brand-soft/80 dark:bg-star-trail/10'
                       }`}
                     >
                       <div className="flex items-start justify-between gap-3">
@@ -116,10 +134,21 @@ export default function Header() {
           )}
         </div>
 
-        {/* 用户头像 */}
-        <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-indigo-600 to-purple-600 flex items-center justify-center text-white font-bold shadow-lg shadow-indigo-500/30">
-          U
+        <div className="hidden sm:flex items-center gap-2 text-sm text-slate-700 dark:text-slate-200" title={`当前管理员：${username}`}>
+          <User size={18} aria-hidden="true" />
+          <span className="max-w-32 truncate">{username}</span>
         </div>
+        <button
+          type="button"
+          onClick={handleLogout}
+          disabled={isLoggingOut}
+          className="inline-flex items-center gap-2 rounded-xl px-3 py-2.5 text-sm font-medium text-slate-700 dark:text-slate-200 hover:bg-white/50 dark:hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-60 transition-colors"
+          title="退出登录"
+        >
+          <LogOut size={18} aria-hidden="true" />
+          {isLoggingOut ? '退出中…' : '退出登录'}
+        </button>
+        {logoutError && <span role="alert" className="sr-only">{logoutError}</span>}
       </div>
     </header>
   )

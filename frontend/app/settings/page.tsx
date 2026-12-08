@@ -1,788 +1,842 @@
-'use client'
+"use client"
 
-import { useState, useEffect } from 'react'
-import {
-  Save,
-  Key,
-  Bot,
-  Settings as SettingsIcon,
-  CheckCircle,
-  Eye,
-  EyeOff,
-  Loader2,
-  MessageCircle,
-  Image as ImageIcon,
-  Plus,
-  Trash2,
-  TestTube,
-  Star,
-  Wand2,
-  RefreshCw
-} from 'lucide-react'
+import { useEffect, useState } from "react"
+import { CheckCircle, KeyRound, Loader2, RefreshCw, Save, Search, ShieldCheck, TestTube2, XCircle } from "lucide-react"
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'
-const DEV88_DEFAULT_MODEL = 'gpt-5-nano [渠道id:33][輸出3k上限]'
+import { API_URL, apiFetch } from "@/lib/api"
 
-const normalizeOpenAIModel = (baseUrl: string, model: string) => {
-  if (baseUrl.includes('api.dev88.tech') && model === 'gpt-5-nano') {
-    return DEV88_DEFAULT_MODEL
-  }
-  return model
+type ApiProtocol = "auto" | "chat_completions" | "responses" | "gemini"
+
+type AppConfig = {
+  ai_provider: string
+  base_url: string
+  model: string
+  api_protocol?: ApiProtocol
+  enable_auto_publish: boolean
+  max_news_count: number
+  ai_configured: boolean
+  wechat_configured: boolean
 }
 
-const defaultProviderTypes = [
-  { type: 'pollinations', name: 'Pollinations.ai', description: '完全免费，无需API Key', requires_config: false, recommended: true },
-  { type: 'pexels', name: 'Pexels', description: '免费高质量图库', requires_config: true, recommended: true },
-  { type: 'tongyi_wanxiang', name: '通义万相', description: '阿里云AI绘画，支持中文', requires_config: true, recommended: true },
-  { type: 'leonardo', name: 'Leonardo.ai', description: '每日150 tokens免费额度', requires_config: true, recommended: false },
-  { type: 'stable_diffusion', name: 'Stable Diffusion', description: '开源模型', requires_config: true, recommended: false },
+type Provider = {
+  provider: string
+  name: string
+  base_url: string
+  model: string
+  configured: boolean
+  is_enabled: boolean
+  is_default: boolean
+}
+
+type ImageProvider = {
+  id: number
+  provider_type: string
+  name: string
+  is_enabled: boolean
+  is_default: boolean
+  configured: boolean
+  api_config: Record<string, unknown>
+  default_params: Record<string, unknown>
+  priority: number
+}
+
+type ImageProviderDraft = {
+  name: string
+  base_url: string
+  model: string
+  width: string
+  height: string
+  style: string
+  is_enabled: boolean
+  is_default: boolean
+  priority: string
+}
+
+type ModelOption = {
+  id: string
+  name: string
+}
+
+type WeChatConfig = {
+  configured: boolean
+  app_id: string
+  app_id_configured: boolean
+  app_secret_configured: boolean
+  app_id_masked: string
+  config_source: string
+  draft_writes_enabled: boolean
+}
+
+type WeChatDiagnose = {
+  configured: boolean
+  config_source: string
+  app_id_masked: string
+  access_token: {
+    ok: boolean
+    status_code?: number
+    detail?: unknown
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null
+}
+
+function asConfig(value: unknown): AppConfig | null {
+  if (!isRecord(value) || !isRecord(value.config)) return null
+  const config = value.config
+  if (
+    typeof config.ai_provider !== "string" ||
+    typeof config.base_url !== "string" ||
+    typeof config.model !== "string" ||
+    typeof config.ai_configured !== "boolean" ||
+    typeof config.wechat_configured !== "boolean"
+  ) return null
+  const protocol = config.api_protocol
+  return {
+    ai_provider: config.ai_provider,
+    base_url: config.base_url,
+    model: config.model,
+    api_protocol:
+      protocol === "chat_completions" || protocol === "responses" || protocol === "gemini" || protocol === "auto"
+        ? protocol
+        : "auto",
+    enable_auto_publish: config.enable_auto_publish === true,
+    max_news_count: typeof config.max_news_count === "number" ? config.max_news_count : 20,
+    ai_configured: config.ai_configured,
+    wechat_configured: config.wechat_configured,
+  }
+}
+
+function asProviders(value: unknown): Provider[] {
+  if (!isRecord(value) || !Array.isArray(value.providers)) return []
+  return value.providers.flatMap((item): Provider[] => {
+    if (!isRecord(item) || typeof item.provider !== "string" || typeof item.name !== "string") return []
+    return [{
+      provider: item.provider,
+      name: item.name,
+      base_url: typeof item.base_url === "string" ? item.base_url : "",
+      model: typeof item.model === "string" ? item.model : "",
+      configured: item.configured === true,
+      is_enabled: item.is_enabled === true,
+      is_default: item.is_default === true,
+    }]
+  })
+}
+
+function asImageProviders(value: unknown): ImageProvider[] {
+  if (!isRecord(value) || !Array.isArray(value.configs)) return []
+  return value.configs.flatMap((item): ImageProvider[] => {
+    if (!isRecord(item) || typeof item.id !== "number" || typeof item.provider_type !== "string" || typeof item.name !== "string") return []
+    const apiConfig = isRecord(item.api_config) ? item.api_config : {}
+    const defaultParams = isRecord(item.default_params) ? item.default_params : {}
+    return [{
+      id: item.id,
+      provider_type: item.provider_type,
+      name: item.name,
+      is_enabled: item.is_enabled === true,
+      is_default: item.is_default === true,
+      configured: item.configured === true,
+      api_config: apiConfig,
+      default_params: defaultParams,
+      priority: typeof item.priority === "number" ? item.priority : 0,
+    }]
+  })
+}
+
+function toImageProviderDraft(provider: ImageProvider): ImageProviderDraft {
+  const baseUrl = typeof provider.api_config.base_url === "string" ? provider.api_config.base_url : ""
+  const model = typeof provider.api_config.model === "string"
+    ? provider.api_config.model
+    : provider.provider_type === "tongyi_wanxiang"
+      ? "wanx2.1-t2i-turbo"
+      : ""
+  const width = typeof provider.default_params.width === "number" ? String(provider.default_params.width) : "900"
+  const height = typeof provider.default_params.height === "number" ? String(provider.default_params.height) : "500"
+  const style = typeof provider.default_params.style === "string" ? provider.default_params.style : "professional"
+  return {
+    name: provider.name,
+    base_url: baseUrl,
+    model,
+    width,
+    height,
+    style,
+    is_enabled: provider.is_enabled,
+    is_default: provider.is_default,
+    priority: String(provider.priority),
+  }
+}
+
+function isStockImageProvider(providerType: string): boolean {
+  return providerType === "pexels"
+}
+
+function isTongyiImageProvider(providerType: string): boolean {
+  return providerType === "tongyi_wanxiang"
+}
+
+const TONGYI_MODELS = [
+  { id: "wanx2.1-t2i-turbo", name: "wanx2.1-t2i-turbo（推荐，更快）" },
+  { id: "wanx2.1-t2i-plus", name: "wanx2.1-t2i-plus（更高质量）" },
+  { id: "wanx-v1", name: "wanx-v1（旧模型）" },
 ]
 
+function imageProviderNeedsApiKey(providerType: string): boolean {
+  return providerType !== "pollinations"
+}
+
+function asModelOptions(value: unknown): ModelOption[] {
+  if (!isRecord(value) || value.success !== true || !Array.isArray(value.models)) return []
+  return value.models.flatMap((item): ModelOption[] => {
+    if (!isRecord(item) || typeof item.id !== "string") return []
+    return [{
+      id: item.id,
+      name: typeof item.name === "string" ? item.name : item.id,
+    }]
+  })
+}
+
+function asWeChatConfig(value: unknown): WeChatConfig | null {
+  if (!isRecord(value)) return null
+  return {
+    configured: value.configured === true,
+    app_id: typeof value.app_id === "string" ? value.app_id : "",
+    app_id_configured: value.app_id_configured === true,
+    app_secret_configured: value.app_secret_configured === true,
+    app_id_masked: typeof value.app_id_masked === "string" ? value.app_id_masked : "",
+    config_source: typeof value.config_source === "string" ? value.config_source : "unknown",
+    draft_writes_enabled: value.draft_writes_enabled === true,
+  }
+}
+
+function asWeChatDiagnose(value: unknown): WeChatDiagnose | null {
+  if (!isRecord(value) || !isRecord(value.access_token)) return null
+  return {
+    configured: value.configured === true,
+    config_source: typeof value.config_source === "string" ? value.config_source : "unknown",
+    app_id_masked: typeof value.app_id_masked === "string" ? value.app_id_masked : "",
+    access_token: {
+      ok: value.access_token.ok === true,
+      status_code: typeof value.access_token.status_code === "number" ? value.access_token.status_code : undefined,
+      detail: value.access_token.detail,
+    },
+  }
+}
+
+function getResponseMessage(payload: unknown, fallback: string): string {
+  if (!isRecord(payload)) return fallback
+  const detail = payload.detail
+  if (typeof detail === "string") return detail
+  if (isRecord(detail)) {
+    const message = detail.message ?? detail.error
+    if (typeof message === "string") return message
+  }
+  return typeof payload.message === "string" ? payload.message : fallback
+}
+
 export default function SettingsPage() {
-  const [loading, setLoading] = useState(false)
-  const [saved, setSaved] = useState(false)
-  const [activeTab, setActiveTab] = useState('ai')
-  const [showSecrets, setShowSecrets] = useState<Record<string, boolean>>({})
+  const [config, setConfig] = useState<AppConfig | null>(null)
+  const [providers, setProviders] = useState<Provider[]>([])
+  const [imageProviders, setImageProviders] = useState<ImageProvider[]>([])
+  const [wechatConfig, setWechatConfig] = useState<WeChatConfig | null>(null)
+  const [wechatDiagnose, setWechatDiagnose] = useState<WeChatDiagnose | null>(null)
+  const [wechatAppId, setWechatAppId] = useState("")
+  const [wechatAppSecret, setWechatAppSecret] = useState("")
+  const [wechatDraftWritesEnabled, setWechatDraftWritesEnabled] = useState(false)
+  const [imageProviderDrafts, setImageProviderDrafts] = useState<Record<number, ImageProviderDraft>>({})
+  const [imageProviderKeys, setImageProviderKeys] = useState<Record<number, string>>({})
+  const [savingWechat, setSavingWechat] = useState(false)
+  const [savingImageProviderId, setSavingImageProviderId] = useState<number | null>(null)
+  const [testingImageProviderId, setTestingImageProviderId] = useState<number | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [saving, setSaving] = useState(false)
+  const [probing, setProbing] = useState(false)
+  const [testing, setTesting] = useState<"test-api" | "test-wechat" | null>(null)
+  const [apiKey, setApiKey] = useState("")
+  const [apiProtocol, setApiProtocol] = useState<ApiProtocol>("auto")
+  const [modelOptions, setModelOptions] = useState<ModelOption[]>([])
+  const [message, setMessage] = useState<string | null>(null)
 
-  const [config, setConfig] = useState({
-    aiProvider: 'openai',
-    deepseekApiKey: '',
-    deepseekBaseUrl: 'https://api.deepseek.com/v1',
-    deepseekModel: 'deepseek-chat',
-    openaiApiKey: '',
-    openaiBaseUrl: 'https://api.dev88.tech/v1',
-    openaiModel: DEV88_DEFAULT_MODEL,
-    geminiApiKey: '',
-    geminiBaseUrl: 'https://generativelanguage.googleapis.com/v1beta',
-    geminiModel: 'gemini-pro',
-    wechatAppId: '',
-    wechatAppSecret: '',
-  })
-
-  const [imageProviders, setImageProviders] = useState<any[]>([])
-  const [providerTypes, setProviderTypes] = useState<any[]>(defaultProviderTypes)
-  const [showAddProvider, setShowAddProvider] = useState(false)
-  const [newProvider, setNewProvider] = useState({
-    provider_type: 'pollinations',
-    name: 'Pollinations.ai',
-    api_key: '',
-    is_default: false,
-    default_width: 900,
-    default_height: 500
-  })
-
-  useEffect(() => {
-    loadConfig()
-    loadImageProviders()
-  }, [])
-
-  const loadConfig = async () => {
+  const load = async () => {
+    setLoading(true)
+    setMessage(null)
     try {
-      const [globalResponse, providersResponse] = await Promise.all([
-        fetch(`${API_URL}/api/config`),
-        fetch(`${API_URL}/api/config/providers`),
+      const [configResponse, providersResponse, imageResponse, wechatConfigResponse, wechatDiagnoseResponse] = await Promise.all([
+        apiFetch(`${API_URL}/api/config/`),
+        apiFetch(`${API_URL}/api/config/providers`),
+        apiFetch(`${API_URL}/api/image-providers/configs`),
+        apiFetch(`${API_URL}/api/wechat/config`),
+        apiFetch(`${API_URL}/api/wechat/diagnose`),
       ])
-
-      if (globalResponse.ok) {
-        const data = await globalResponse.json()
-        if (data.config) {
-          setConfig(prev => {
-            const activeProvider = data.config.ai_provider || prev.aiProvider
-            const nextConfig = {
-              ...prev,
-              aiProvider: activeProvider,
-              wechatAppId: data.config.wechat_app_id || '',
-              wechatAppSecret: data.config.wechat_app_secret || '',
-            }
-
-            if (activeProvider === 'deepseek') {
-              nextConfig.deepseekApiKey = data.config.api_key || ''
-              nextConfig.deepseekBaseUrl = data.config.base_url || prev.deepseekBaseUrl
-              nextConfig.deepseekModel = data.config.model || prev.deepseekModel
-            } else if (activeProvider === 'openai') {
-              nextConfig.openaiApiKey = data.config.api_key || ''
-              nextConfig.openaiBaseUrl = data.config.base_url || prev.openaiBaseUrl
-              nextConfig.openaiModel = normalizeOpenAIModel(
-                nextConfig.openaiBaseUrl,
-                data.config.model || prev.openaiModel,
-              )
-            } else if (activeProvider === 'gemini') {
-              nextConfig.geminiApiKey = data.config.api_key || ''
-              nextConfig.geminiBaseUrl = data.config.base_url || prev.geminiBaseUrl
-              nextConfig.geminiModel = data.config.model || prev.geminiModel
-            }
-
-            return nextConfig
-          })
-        }
+      const configData: unknown = configResponse.ok ? await configResponse.json() : null
+      const providersData: unknown = providersResponse.ok ? await providersResponse.json() : null
+      const imageData: unknown = imageResponse.ok ? await imageResponse.json() : null
+      const wechatConfigData: unknown = wechatConfigResponse.ok ? await wechatConfigResponse.json() : null
+      const wechatDiagnoseData: unknown = wechatDiagnoseResponse.ok ? await wechatDiagnoseResponse.json() : null
+      const nextImageProviders = asImageProviders(imageData)
+      const nextWechatConfig = asWeChatConfig(wechatConfigData)
+      const nextConfig = asConfig(configData)
+      setConfig(nextConfig)
+      if (nextConfig?.api_protocol) setApiProtocol(nextConfig.api_protocol)
+      setProviders(asProviders(providersData))
+      setImageProviders(nextImageProviders)
+      setImageProviderDrafts(Object.fromEntries(nextImageProviders.map((provider) => [provider.id, toImageProviderDraft(provider)])))
+      setImageProviderKeys({})
+      setWechatConfig(nextWechatConfig)
+      setWechatDiagnose(asWeChatDiagnose(wechatDiagnoseData))
+      if (nextWechatConfig) {
+        setWechatAppId(nextWechatConfig.app_id)
+        setWechatDraftWritesEnabled(nextWechatConfig.draft_writes_enabled)
+        setWechatAppSecret("")
       }
-
-      if (providersResponse.ok) {
-        const providerData = await providersResponse.json()
-        if (providerData.success && Array.isArray(providerData.providers)) {
-          const providerMap = Object.fromEntries(
-            providerData.providers.map((item: any) => [item.provider, item])
-          )
-
-          setConfig(prev => ({
-            ...prev,
-            deepseekBaseUrl: providerMap.deepseek?.base_url || prev.deepseekBaseUrl,
-            deepseekModel: providerMap.deepseek?.model || prev.deepseekModel,
-            openaiBaseUrl: providerMap.openai?.base_url || prev.openaiBaseUrl,
-            openaiModel: normalizeOpenAIModel(
-              providerMap.openai?.base_url || prev.openaiBaseUrl,
-              providerMap.openai?.model || prev.openaiModel,
-            ),
-            geminiBaseUrl: providerMap.gemini?.base_url || prev.geminiBaseUrl,
-            geminiModel: providerMap.gemini?.model || prev.geminiModel,
-          }))
-        }
-      }
-    } catch (error) {
-      console.error('加载配置失败:', error)
+      if (!configResponse.ok || !wechatConfigResponse.ok || !wechatDiagnoseResponse.ok) setMessage("无法完整读取配置状态，请检查管理员会话和服务状态。")
+    } catch {
+      setMessage("无法连接到服务，请检查部署状态。")
+    } finally {
+      setLoading(false)
     }
   }
 
-  const loadImageProviders = async () => {
-    try {
-      const localConfigs = localStorage.getItem('image_providers')
-      if (localConfigs) setImageProviders(JSON.parse(localConfigs))
-      
-      const response = await fetch(`${API_URL}/api/image-providers/configs`)
-      if (response.ok) {
-        const data = await response.json()
-        if (data.success && data.configs) {
-          setImageProviders(data.configs)
-          localStorage.setItem('image_providers', JSON.stringify(data.configs))
-        }
-      }
-    } catch (error) {
-      console.error('加载图片配置失败:', error)
-    }
-  }
+  useEffect(() => { void load() }, [])
 
-  const handleAddProvider = async () => {
-    setLoading(true)
+  const save = async () => {
+    if (!config) return
+    setSaving(true)
+    setMessage(null)
     try {
-      const providerType = providerTypes.find(p => p.type === newProvider.provider_type)
-      const apiConfig = providerType?.requires_config ? { api_key: newProvider.api_key } : {}
-      const width = newProvider.default_width || 900
-      const height = newProvider.default_height || 500
-
-      const response = await fetch(`${API_URL}/api/image-providers/configs`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+      const response = await apiFetch(`${API_URL}/api/config/`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          provider_type: newProvider.provider_type,
-          name: newProvider.name || providerType?.name,
-          api_config: apiConfig,
-          default_params: { width, height },
-          is_default: newProvider.is_default,
-          priority: imageProviders.length
+          ai_provider: config.ai_provider,
+          base_url: config.base_url,
+          model: config.model,
+          api_protocol: apiProtocol,
+          enable_auto_publish: config.enable_auto_publish,
+          max_news_count: config.max_news_count,
         }),
       })
-
-      if (!response.ok && response.status === 404) {
-        const localConfig = {
-          id: Date.now(),
-          provider_type: newProvider.provider_type,
-          name: newProvider.name || providerType?.name,
-          api_config: apiConfig,
-          default_params: { width, height },
-          is_default: newProvider.is_default,
-          is_enabled: true,
-          priority: imageProviders.length,
-        }
-        const updatedProviders = [...imageProviders, localConfig]
-        setImageProviders(updatedProviders)
-        localStorage.setItem('image_providers', JSON.stringify(updatedProviders))
-        setShowAddProvider(false)
-        setLoading(false)
-        return
-      }
-      
-      await loadImageProviders()
-      setShowAddProvider(false)
-    } catch (error) {
-      alert('添加失败')
+      if (!response.ok) throw new Error()
+      setMessage(apiKey.trim() ? "非敏感偏好已保存；API Key 请通过“测试 AI 连接”成功后加密入库。" : "非敏感偏好已保存。")
+      await load()
+    } catch {
+      setMessage("保存失败，请稍后重试。")
     } finally {
-      setLoading(false)
+      setSaving(false)
     }
   }
 
-  const handleDeleteProvider = async (id: number) => {
-    if (!confirm('确定删除？')) return
-    setLoading(true)
-    try {
-      const response = await fetch(`${API_URL}/api/image-providers/configs/${id}`, { method: 'DELETE' })
-      if (!response.ok && response.status === 404) {
-        const updatedProviders = imageProviders.filter(p => p.id !== id)
-        setImageProviders(updatedProviders)
-        localStorage.setItem('image_providers', JSON.stringify(updatedProviders))
-        setLoading(false)
-        return
-      }
-      await loadImageProviders()
-    } catch (error) {
-      alert('删除失败')
-    } finally {
-      setLoading(false)
+  const saveWeChatConfig = async () => {
+    const appId = wechatAppId.trim()
+    const appSecret = wechatAppSecret.trim()
+    if (!appId) {
+      setMessage("请填写微信公众号 AppID。")
+      return
     }
-  }
-
-  const handleTestProvider = async (id: number) => {
-    setLoading(true)
-    try {
-      const response = await fetch(`${API_URL}/api/image-providers/configs/${id}/test`, { method: 'POST' })
-      if (!response.ok && response.status === 404) {
-        const provider = imageProviders.find(p => p.id === id)
-        alert(provider?.provider_type === 'pollinations' ? 'Pollinations 配置有效' : '配置已保存')
-        setLoading(false)
-        return
-      }
-      const result = await response.json()
-      alert(result.success ? '测试成功' : `失败：${result.message}`)
-    } catch (error) {
-      alert('测试失败')
-    } finally {
-      setLoading(false)
+    if (!appSecret && !wechatConfig?.app_secret_configured) {
+      setMessage("请填写微信公众号 AppSecret。")
+      return
     }
-  }
 
-  const handleSetDefault = async (id: number) => {
-    setLoading(true)
+    setSavingWechat(true)
+    setMessage(null)
     try {
-      const response = await fetch(`${API_URL}/api/image-providers/configs/${id}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ is_default: true }),
+      const response = await apiFetch(`${API_URL}/api/wechat/config`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          app_id: appId,
+          app_secret: appSecret || undefined,
+          draft_writes_enabled: wechatDraftWritesEnabled,
+        }),
       })
-      if (!response.ok && response.status === 404) {
-        const updatedProviders = imageProviders.map(p => ({ ...p, is_default: p.id === id }))
-        setImageProviders(updatedProviders)
-        localStorage.setItem('image_providers', JSON.stringify(updatedProviders))
-        setLoading(false)
-        return
-      }
-      await loadImageProviders()
+      const result: unknown = await response.json().catch(() => null)
+      if (!response.ok) throw new Error(getResponseMessage(result, "微信公众号配置保存失败。"))
+      setWechatAppSecret("")
+      await load()
+      setMessage("微信公众号配置已加密保存，并已刷新连接诊断。")
     } catch (error) {
-      alert('设置失败')
+      setMessage(error instanceof Error ? error.message : "微信公众号配置保存失败。")
     } finally {
-      setLoading(false)
+      setSavingWechat(false)
     }
   }
 
-  const handleQuickSetup = async () => {
-    setLoading(true)
+  const updateImageProviderDraft = (id: number, patch: Partial<ImageProviderDraft>) => {
+    setImageProviderDrafts((current) => ({
+      ...current,
+      [id]: { ...current[id], ...patch },
+    }))
+  }
+
+  const saveImageProvider = async (provider: ImageProvider, clearApiKey = false): Promise<boolean> => {
+    const draft = imageProviderDrafts[provider.id]
+    if (!draft) return false
+    const width = Number.parseInt(draft.width, 10)
+    const height = Number.parseInt(draft.height, 10)
+    const priority = Number.parseInt(draft.priority, 10)
+    if (!draft.name.trim() || !Number.isFinite(width) || !Number.isFinite(height) || !Number.isFinite(priority)) {
+      setMessage("请完整填写图片渠道名称、尺寸和优先级。")
+      return false
+    }
+
+    setSavingImageProviderId(provider.id)
+    setMessage(null)
     try {
-      const response = await fetch(`${API_URL}/api/image-providers/quick-setup`, { method: 'POST' })
-      if (!response.ok && response.status === 404) {
-        const now = new Date().toISOString()
-        const localConfigs = [
-          { id: Date.now(), provider_type: 'pollinations', name: 'Pollinations.ai', api_config: {}, default_params: { width: 900, height: 500 }, is_default: true, is_enabled: true },
-          { id: Date.now() + 1, provider_type: 'pexels', name: 'Pexels', api_config: { api_key: '' }, default_params: { width: 900, height: 500 }, is_default: false, is_enabled: true },
-          { id: Date.now() + 2, provider_type: 'tongyi_wanxiang', name: '通义万相', api_config: { api_key: '' }, default_params: { width: 900, height: 500 }, is_default: false, is_enabled: true },
-        ]
-        setImageProviders(localConfigs)
-        localStorage.setItem('image_providers', JSON.stringify(localConfigs))
-        setLoading(false)
-        return
+      const apiKeyValue = clearApiKey ? "" : (imageProviderKeys[provider.id] || "").trim()
+      const stockImage = isStockImageProvider(provider.provider_type)
+      const tongyiImage = isTongyiImageProvider(provider.provider_type)
+      const apiConfig = stockImage
+        ? { ...provider.api_config }
+        : tongyiImage
+          ? {
+              ...provider.api_config,
+              base_url: "https://dashscope.aliyuncs.com/api/v1/services/aigc/text2image/image-synthesis",
+              model: TONGYI_MODELS.some((item) => item.id === draft.model.trim()) ? draft.model.trim() : "wanx2.1-t2i-turbo",
+            }
+        : {
+            ...provider.api_config,
+            base_url: draft.base_url.trim() || undefined,
+            model: draft.model.trim() || undefined,
+          }
+      const body: Record<string, unknown> = {
+        name: draft.name.trim(),
+        api_config: apiConfig,
+        default_params: {
+          ...provider.default_params,
+          width,
+          height,
+          style: draft.style.trim() || "professional",
+        },
+        is_enabled: draft.is_enabled || (!clearApiKey && Boolean(apiKeyValue) && (stockImage || tongyiImage)),
+        is_default: draft.is_default,
+        priority,
       }
-      await loadImageProviders()
+      if (clearApiKey || apiKeyValue) body.api_key = apiKeyValue
+
+      const response = await apiFetch(`${API_URL}/api/image-providers/configs/${provider.id}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      })
+      const result: unknown = await response.json().catch(() => null)
+      if (!response.ok) throw new Error(getResponseMessage(result, "图片渠道保存失败。"))
+      await load()
+      setMessage(clearApiKey ? `${provider.name} 的 API Key 已清除。` : `${provider.name} 配置已保存。`)
+      return true
     } catch (error) {
-      alert('快速设置失败')
+      setMessage(error instanceof Error ? error.message : "图片渠道保存失败。")
+      return false
     } finally {
-      setLoading(false)
+      setSavingImageProviderId(null)
     }
   }
 
-  const handleSave = async () => {
-    setLoading(true)
+  const testImageProvider = async (provider: ImageProvider) => {
+    const pendingKey = (imageProviderKeys[provider.id] || "").trim()
+    setTestingImageProviderId(provider.id)
+    setMessage(null)
     try {
-      const providerPayloads = [
-        {
-          provider: 'deepseek',
-          api_key: config.deepseekApiKey.trim(),
-          base_url: config.deepseekBaseUrl,
-          model: config.deepseekModel,
-        },
-        {
-          provider: 'openai',
-          api_key: config.openaiApiKey.trim(),
-          base_url: config.openaiBaseUrl,
-          model: normalizeOpenAIModel(config.openaiBaseUrl, config.openaiModel),
-        },
-        {
-          provider: 'gemini',
-          api_key: config.geminiApiKey.trim(),
-          base_url: config.geminiBaseUrl,
-          model: config.geminiModel,
-        },
-      ]
+      if (pendingKey) {
+        const saved = await saveImageProvider(provider)
+        if (!saved) return
+      }
+      const response = await apiFetch(`${API_URL}/api/image-providers/configs/${provider.id}/test`, { method: "POST" })
+      const result: unknown = await response.json().catch(() => null)
+      if (!response.ok || !isRecord(result) || result.success !== true) {
+        throw new Error(getResponseMessage(result, "图片渠道测试失败。"))
+      }
+      await load()
+      setMessage(`${provider.name} 测试成功：已按官方 Search API 拉取一张样图。`)
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "图片渠道测试失败。")
+    } finally {
+      setTestingImageProviderId(null)
+    }
+  }
 
-      const providerSaveRequests = providerPayloads
-        .filter(item => item.api_key)
-        .map(item =>
-          fetch(`${API_URL}/api/config/providers`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              provider: item.provider,
-              api_key: item.api_key,
-              base_url: item.base_url,
-              model: item.model,
-              is_enabled: true,
-              is_default: false,
-            }),
-          })
+  const probeModels = async () => {
+    if (!config) return
+    const baseUrl = config.base_url.trim()
+    const key = apiKey.trim()
+    if (!baseUrl) {
+      setMessage("请先填写 Base URL，再获取模型列表。")
+      return
+    }
+    if (!key && !config.ai_configured) {
+      setMessage("请先填写 API Key，或先完成一次连接测试以加密保存密钥。")
+      return
+    }
+
+    setProbing(true)
+    setMessage(null)
+    try {
+      const response = await apiFetch(`${API_URL}/api/config/models/probe`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ai_provider: config.ai_provider,
+          base_url: baseUrl,
+          api_key: key || undefined,
+        }),
+      })
+      const result: unknown = await response.json().catch(() => null)
+      if (!response.ok) throw new Error(getResponseMessage(result, "模型列表获取失败。"))
+      const options = asModelOptions(result)
+      if (options.length === 0) throw new Error("服务未返回可识别的模型列表。")
+      setModelOptions(options)
+      const hasCurrentModel = options.some((option) => option.id === config.model)
+      if (!hasCurrentModel) setConfig({ ...config, model: options[0].id })
+      setMessage(`已获取 ${options.length} 个模型，可选择后保存。`)
+    } catch (error) {
+      setModelOptions([])
+      setMessage(error instanceof Error ? error.message : "模型列表获取失败，请检查 Base URL、API Key 和网络。")
+    } finally {
+      setProbing(false)
+    }
+  }
+
+  const testConnection = async (endpoint: "test-api" | "test-wechat") => {
+    if (!config) return
+    setTesting(endpoint)
+    setMessage(null)
+    try {
+      const body = endpoint === "test-api"
+        ? JSON.stringify({
+          ai_provider: config.ai_provider,
+          base_url: config.base_url,
+          model: config.model,
+          api_key: apiKey.trim() || undefined,
+          api_protocol: apiProtocol,
+        })
+        : undefined
+      const response = await apiFetch(`${API_URL}/api/config/${endpoint}`, {
+        method: "POST",
+        headers: body ? { "Content-Type": "application/json" } : undefined,
+        body,
+      })
+      const result: unknown = await response.json().catch(() => null)
+      if (!response.ok || !isRecord(result) || result.success !== true) throw new Error(getResponseMessage(result, "连接测试失败。"))
+      if (endpoint === "test-wechat") {
+        const diagnoseResponse = await apiFetch(`${API_URL}/api/wechat/diagnose`)
+        const diagnoseData: unknown = diagnoseResponse.ok ? await diagnoseResponse.json() : null
+        setWechatDiagnose(asWeChatDiagnose(diagnoseData))
+      }
+      if (endpoint === "test-api") {
+        const credentialSaved = result.credential_saved === true
+        const configurationSaved = result.configuration_saved === true
+        if (credentialSaved) setApiKey("")
+        await load()
+        setMessage(
+          credentialSaved
+            ? "AI 连接测试成功，API Key 已加密保存，后续写作将使用当前提供商与模型。"
+            : configurationSaved
+              ? "AI 连接测试成功，当前提供商与模型已设为默认；未填写新 Key 时继续使用已保存密钥。"
+              : "AI 连接测试成功。",
         )
-
-      const providerSaveResponses = await Promise.all(providerSaveRequests)
-      const hasProviderSaveFailed = providerSaveResponses.some(item => !item.ok)
-      if (hasProviderSaveFailed) {
-        throw new Error('保存提供商配置失败')
+      } else {
+        setMessage("微信连接测试成功，诊断状态已刷新。")
       }
-
-      const response = await fetch(`${API_URL}/api/config/providers/${config.aiProvider}/activate`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          wechat_app_id: config.wechatAppId,
-          wechat_app_secret: config.wechatAppSecret,
-        }),
-      })
-      if (!response.ok) {
-        const errorData = await response.json().catch(() => null)
-        throw new Error(errorData?.detail || '保存失败')
-      }
-
-      setSaved(true)
-      setTimeout(() => setSaved(false), 3000)
     } catch (error) {
-      const message = error instanceof Error ? error.message : '保存配置失败'
-      alert(message)
+      setMessage(error instanceof Error ? error.message : "连接测试失败；请检查当前页面配置、网络及服务商状态。")
     } finally {
-      setLoading(false)
+      setTesting(null)
     }
   }
 
-  const handleTestConnection = async (provider: 'deepseek' | 'openai') => {
-    setLoading(true)
-    try {
-      const providerLabel = provider === 'deepseek' ? 'DeepSeek' : 'OpenAI'
-      const apiKey = provider === 'deepseek' ? config.deepseekApiKey : config.openaiApiKey
-      if (!apiKey) {
-        alert(`请先填写 ${providerLabel} 的 API Key`)
-        return
-      }
-      const response = await fetch(`${API_URL}/api/config/test-api`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          api_key: apiKey,
-          base_url: provider === 'deepseek' ? config.deepseekBaseUrl : config.openaiBaseUrl,
-          model: provider === 'deepseek' ? config.deepseekModel : config.openaiModel,
-        }),
-      })
-      const result = await response.json()
-      alert(result.success ? `${providerLabel} 连接成功` : `连接失败：${result.message}`)
-    } catch (error) {
-      alert('连接测试失败')
-    } finally {
-      setLoading(false)
-    }
-  }
-
-  const tabs = [
-    { id: 'ai', name: 'AI 模型', icon: Bot },
-    { id: 'image', name: '图片生成', icon: ImageIcon },
-    { id: 'wechat', name: '微信公众号', icon: MessageCircle },
-  ]
-
-  const inputClasses = "w-full px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-sm focus:outline-none focus:border-violet-400 focus:ring-2 focus:ring-violet-100 transition-all"
+  const selectedProvider = providers.find((provider) => provider.provider === config?.ai_provider)
+  const aiCredentialsReady = config?.ai_configured === true
+  const wechatCredentialsReady = wechatConfig?.configured === true
+  const wechatConnectionReady = wechatDiagnose?.access_token.ok === true
+  const wechatStatusLabel = !wechatConfig
+    ? "状态未知"
+    : !wechatCredentialsReady
+      ? "凭据未完整配置"
+      : !wechatDiagnose
+        ? "等待验证"
+        : wechatConnectionReady
+          ? "连接正常"
+          : "连接失败"
+  const wechatDetailMessage = (() => {
+    const detail = wechatDiagnose?.access_token.detail
+    return isRecord(detail) && typeof detail.message === "string" ? detail.message : ""
+  })()
 
   return (
-    <div className="min-h-screen bg-slate-50">
-      {/* 头部 */}
-      <div className="bg-white border-b border-slate-200 sticky top-0 z-30">
-        <div className="max-w-4xl mx-auto px-6 py-4">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-3">
-              <div className="w-10 h-10 rounded-xl bg-slate-900 flex items-center justify-center">
-                <SettingsIcon className="w-5 h-5 text-white" />
-              </div>
-              <div>
-                <h1 className="text-lg font-semibold text-slate-900">系统设置</h1>
-                <p className="text-xs text-slate-500">配置AI、图片和发布服务</p>
-              </div>
+    <main className="min-h-screen bg-slate-50 p-6 md:p-8">
+      <div className="mx-auto max-w-5xl space-y-6">
+        <header className="flex flex-wrap items-start justify-between gap-4">
+          <div>
+            <h1 className="text-2xl font-bold text-slate-900">系统设置</h1>
+            <p className="mt-1 text-sm text-slate-600">管理 AI 服务偏好，使用页面当前输入完成模型获取和连接测试。</p>
+          </div>
+          <button onClick={() => void load()} disabled={loading} className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-60">
+            <RefreshCw className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} /> 刷新状态
+          </button>
+        </header>
+
+        <section className="rounded-2xl border border-emerald-200 bg-emerald-50 p-5 text-emerald-950">
+          <div className="flex gap-3">
+            <ShieldCheck className="mt-0.5 h-5 w-5 shrink-0" />
+            <div>
+              <h2 className="font-semibold">凭据安全边界</h2>
+              <p className="mt-1 text-sm">AI API Key 在连接测试成功后会由后端加密保存，刷新页面不会回显明文；模型探测和写作会复用已保存密钥。微信 AppSecret 与图片服务 API Key 同样加密保存。</p>
             </div>
-            <div className="flex items-center gap-3">
-              {saved && (
-                <span className="flex items-center gap-1 text-emerald-600 text-sm font-medium">
-                  <CheckCircle className="w-4 h-4" />
-                  已保存
+          </div>
+        </section>
+
+        {message && <p className="rounded-xl border border-slate-200 bg-white px-4 py-3 text-sm text-slate-700">{message}</p>}
+
+        {loading || !config ? (
+          <div className="flex items-center gap-2 rounded-2xl border border-slate-200 bg-white p-6 text-slate-600"><Loader2 className="h-5 w-5 animate-spin" /> 正在读取设置…</div>
+        ) : (
+          <>
+            <section className="rounded-2xl border border-slate-200 bg-white p-6">
+              <h2 className="text-lg font-semibold text-slate-900">服务状态</h2>
+              <div className="mt-4 grid gap-3 md:grid-cols-2">
+                <div className="flex items-center justify-between rounded-xl bg-slate-50 px-4 py-3">
+                  <span className="font-medium text-slate-800">AI 服务</span>
+                  <span className={`inline-flex items-center gap-1 text-sm ${aiCredentialsReady ? "text-blue-700" : "text-amber-700"}`}>
+                    {aiCredentialsReady ? <CheckCircle className="h-4 w-4" /> : <XCircle className="h-4 w-4" />}
+                    {aiCredentialsReady ? "密钥已配置，可直接测试/写作" : "未检测到 AI 密钥"}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between rounded-xl bg-slate-50 px-4 py-3">
+                  <span className="font-medium text-slate-800">微信公众号草稿</span>
+                  <span className={`inline-flex items-center gap-1 text-sm ${wechatConnectionReady ? "text-emerald-700" : "text-amber-700"}`}>
+                    {wechatConnectionReady ? <CheckCircle className="h-4 w-4" /> : <XCircle className="h-4 w-4" />}
+                    {wechatStatusLabel}
+                  </span>
+                </div>
+              </div>
+              <div className="mt-4 flex flex-wrap gap-3">
+                <button onClick={() => void testConnection("test-api")} disabled={testing === "test-api"} className="inline-flex items-center gap-2 rounded-lg bg-slate-900 px-3 py-2 text-sm font-medium text-white hover:bg-slate-700 disabled:opacity-60">
+                  {testing === "test-api" && <Loader2 className="h-4 w-4 animate-spin" />} 测试 AI 连接
+                </button>
+                <button onClick={() => void testConnection("test-wechat")} disabled={testing === "test-wechat"} className="inline-flex items-center gap-2 rounded-lg border border-slate-300 px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60">
+                  {testing === "test-wechat" && <Loader2 className="h-4 w-4 animate-spin" />} 测试微信连接
+                </button>
+              </div>
+            </section>
+
+            <section className="rounded-2xl border border-slate-200 bg-white p-6">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h2 className="text-lg font-semibold text-slate-900">微信公众号配置</h2>
+                  <p className="mt-1 text-sm text-slate-600">以下状态来自后端部署配置与微信 access_token 实际诊断，不展示 AppSecret 明文。</p>
+                </div>
+                <span className={`inline-flex items-center gap-1 rounded-lg px-3 py-1.5 text-sm ${wechatConnectionReady ? "bg-emerald-50 text-emerald-700" : "bg-amber-50 text-amber-700"}`}>
+                  {wechatConnectionReady ? <CheckCircle className="h-4 w-4" /> : <XCircle className="h-4 w-4" />}
+                  {wechatStatusLabel}
                 </span>
-              )}
-              <button
-                onClick={handleSave}
-                disabled={loading}
-                className="flex items-center gap-2 px-4 py-2 rounded-xl bg-violet-500 text-white text-sm font-medium hover:bg-violet-600 disabled:opacity-50 transition-colors"
-              >
-                {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
-                保存配置
+              </div>
+              <div className="mt-4 grid gap-4 md:grid-cols-2">
+                <label className="text-sm font-medium text-slate-700">AppID
+                  <input
+                    value={wechatAppId}
+                    onChange={(event) => setWechatAppId(event.target.value)}
+                    placeholder="wx..."
+                    className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 text-slate-900 placeholder:text-slate-400"
+                  />
+                </label>
+                <label className="text-sm font-medium text-slate-700">AppSecret
+                  <input
+                    type="password"
+                    autoComplete="off"
+                    value={wechatAppSecret}
+                    onChange={(event) => setWechatAppSecret(event.target.value)}
+                    placeholder={wechatConfig?.app_secret_configured ? "已配置；留空表示保留原值" : "填写 AppSecret"}
+                    className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 text-slate-900 placeholder:text-slate-400"
+                  />
+                </label>
+                <label className="flex items-center justify-between gap-4 rounded-lg border border-slate-200 px-3 py-3 md:col-span-2">
+                  <span>
+                    <span className="block text-sm font-medium text-slate-800">允许创建微信草稿</span>
+                    <span className="mt-0.5 block text-xs text-slate-500">只允许写入草稿箱，不会自动正式群发。</span>
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={wechatDraftWritesEnabled}
+                    onChange={(event) => setWechatDraftWritesEnabled(event.target.checked)}
+                    className="h-4 w-4 rounded border-slate-300 text-blue-600"
+                  />
+                </label>
+              </div>
+              <div className="mt-4 flex flex-wrap items-center gap-3">
+                <button onClick={() => void saveWeChatConfig()} disabled={savingWechat} className="inline-flex items-center gap-2 rounded-lg bg-night px-4 py-2 text-sm font-medium text-white hover:bg-night/90 disabled:opacity-60">
+                  {savingWechat ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />} 保存微信配置
+                </button>
+                <span className="text-xs text-slate-500">
+                  当前来源：{wechatConfig?.config_source === "database" ? "页面加密配置" : wechatConfig?.config_source === "env" ? "部署环境变量" : "未配置"}
+                  {wechatConfig?.app_id_masked ? ` · ${wechatConfig.app_id_masked}` : ""}
+                </span>
+              </div>
+              <div className={`mt-4 rounded-lg border px-4 py-3 text-sm ${wechatConnectionReady ? "border-emerald-200 bg-emerald-50 text-emerald-800" : "border-amber-200 bg-amber-50 text-amber-800"}`}>
+                <p className="font-medium">access_token 验证：{wechatConnectionReady ? "成功" : "失败"}</p>
+                <p className="mt-1">{wechatDetailMessage || (wechatConnectionReady ? "后端已从微信接口获取有效 access_token。" : "请检查 AppID、AppSecret、网络与微信公众平台 IP 白名单。")}</p>
+                {wechatDiagnose?.access_token.status_code && <p className="mt-1 text-xs">诊断状态码：{wechatDiagnose.access_token.status_code}</p>}
+              </div>
+            </section>
+
+            <section className="rounded-2xl border border-slate-200 bg-white p-6">
+              <h2 className="text-lg font-semibold text-slate-900">文章生成偏好</h2>
+              <div className="mt-4 grid gap-4 md:grid-cols-2">
+                <label className="text-sm font-medium text-slate-700">默认 AI 提供商
+                  <select value={config.ai_provider} onChange={(event) => {
+                    const provider = providers.find((item) => item.provider === event.target.value)
+                    setModelOptions([])
+                    setConfig({ ...config, ai_provider: event.target.value, base_url: provider?.base_url ?? config.base_url, model: provider?.model ?? config.model })
+                  }} className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 text-slate-900">
+                    {providers.map((provider) => <option key={provider.provider} value={provider.provider}>{provider.name}{provider.configured ? "（已配置）" : "（未配置）"}</option>)}
+                  </select>
+                </label>
+                <label className="text-sm font-medium text-slate-700">API Key
+                  <input type="password" autoComplete="off" value={apiKey} onChange={(event) => setApiKey(event.target.value)} className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 text-slate-900" placeholder={config.ai_configured ? "已加密保存；留空表示继续使用已保存密钥" : "填写服务商 API Key"} />
+                </label>
+                <label className="text-sm font-medium text-slate-700 md:col-span-2">Base URL
+                  <div className="mt-1 flex flex-col gap-2 sm:flex-row">
+                    <input value={config.base_url} onChange={(event) => {
+                      setModelOptions([])
+                      setConfig({ ...config, base_url: event.target.value })
+                    }} className="block w-full rounded-lg border border-slate-300 px-3 py-2 text-slate-900" />
+                    <button type="button" onClick={() => void probeModels()} disabled={probing} className="inline-flex items-center justify-center gap-2 rounded-lg border border-slate-300 px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60 sm:w-32">
+                      {probing ? <Loader2 className="h-4 w-4 animate-spin" /> : <Search className="h-4 w-4" />} 获取模型
+                    </button>
+                  </div>
+                </label>
+                <label className="text-sm font-medium text-slate-700">接口协议
+                  <select value={apiProtocol} onChange={(event) => setApiProtocol(event.target.value as ApiProtocol)} className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 text-slate-900">
+                    <option value="auto">自动检测（推荐）</option>
+                    <option value="chat_completions">Chat Completions</option>
+                    <option value="responses">Responses API</option>
+                    <option value="gemini">Gemini GenerateContent</option>
+                  </select>
+                </label>
+                <label className="text-sm font-medium text-slate-700">模型
+                  <input value={config.model} onChange={(event) => setConfig({ ...config, model: event.target.value })} className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 text-slate-900" placeholder="手动填写模型 ID" />
+                </label>
+                <label className="text-sm font-medium text-slate-700 md:col-span-2">从获取结果选择
+                  <select value={modelOptions.some((option) => option.id === config.model) ? config.model : ""} onChange={(event) => event.target.value && setConfig({ ...config, model: event.target.value })} disabled={modelOptions.length === 0} className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 text-slate-900 disabled:bg-slate-100 disabled:text-slate-500">
+                    <option value="">{modelOptions.length === 0 ? "暂无模型，请先获取" : "选择模型"}</option>
+                    {modelOptions.map((option) => <option key={option.id} value={option.id}>{option.name}</option>)}
+                  </select>
+                </label>
+              </div>
+              {selectedProvider && !selectedProvider.configured && <p className="mt-3 text-sm text-amber-700">当前提供商尚未配置 API Key。填写后请点“测试 AI 连接”，成功后会加密入库并用于后续写作。</p>}
+              {selectedProvider?.configured && <p className="mt-3 text-sm text-emerald-700">当前提供商密钥已配置。可直接获取模型、测试连接或进入热点页写作；无需每次重新输入。</p>}
+              <button onClick={() => void save()} disabled={saving} className="mt-5 inline-flex items-center gap-2 rounded-lg bg-night px-4 py-2 text-sm font-medium text-white hover:bg-night/90 disabled:opacity-60">
+                {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />} 保存非敏感偏好
               </button>
-            </div>
-          </div>
-        </div>
-      </div>
+            </section>
 
-      <div className="max-w-4xl mx-auto px-6 py-6">
-        {/* 标签页 */}
-        <div className="flex gap-2 mb-6">
-          {tabs.map((tab) => (
-            <button
-              key={tab.id}
-              onClick={() => setActiveTab(tab.id)}
-              className={`flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-medium transition-colors ${
-                activeTab === tab.id
-                  ? 'bg-slate-900 text-white'
-                  : 'bg-white text-slate-600 hover:bg-slate-100 border border-slate-200'
-              }`}
-            >
-              <tab.icon className="w-4 h-4" />
-              {tab.name}
-            </button>
-          ))}
-        </div>
-
-        {/* AI 模型配置 */}
-        {activeTab === 'ai' && (
-          <div className="space-y-4">
-            <div className="bg-white rounded-2xl border border-slate-200 p-5">
-              <label className="block text-xs text-slate-500 mb-1.5">默认文章生成提供商</label>
-              <select
-                value={config.aiProvider}
-                onChange={(e) => setConfig({ ...config, aiProvider: e.target.value })}
-                className={inputClasses}
-              >
-                <option value="openai">OpenAI（当前推荐）</option>
-                <option value="deepseek">DeepSeek</option>
-                <option value="gemini">Gemini</option>
-              </select>
-              <p className="text-xs text-slate-500 mt-2">
-                保存时会同步写入各提供商配置；默认提供商用于文章生成的主链路。
-              </p>
-            </div>
-
-            {/* DeepSeek */}
-            <div className="bg-white rounded-2xl border border-slate-200 p-5">
-              <div className="flex items-center justify-between mb-4">
-                <div className="flex items-center gap-3">
-                  <div className="w-9 h-9 rounded-xl bg-orange-100 flex items-center justify-center">
-                    <Bot className="w-4 h-4 text-orange-600" />
-                  </div>
-                  <div>
-                    <h3 className="font-medium text-slate-900">DeepSeek</h3>
-                    <p className="text-xs text-slate-500">性价比高，推荐使用</p>
-                  </div>
-                </div>
-                <button
-                  onClick={() => handleTestConnection('deepseek')}
-                  disabled={loading}
-                  className="px-3 py-1.5 rounded-lg bg-slate-100 text-slate-600 text-xs font-medium hover:bg-slate-200"
-                >
-                  测试连接
-                </button>
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs text-slate-500 mb-1.5">API Key</label>
-                  <div className="relative">
-                    <input
-                      type={showSecrets.deepseek ? 'text' : 'password'}
-                      value={config.deepseekApiKey}
-                      onChange={(e) => setConfig({ ...config, deepseekApiKey: e.target.value })}
-                      placeholder="sk-..."
-                      className={inputClasses + " pr-10"}
-                    />
-                    <button
-                      onClick={() => setShowSecrets(prev => ({ ...prev, deepseek: !prev.deepseek }))}
-                      className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
-                    >
-                      {showSecrets.deepseek ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                    </button>
-                  </div>
-                </div>
-                <div>
-                  <label className="block text-xs text-slate-500 mb-1.5">Model</label>
-                  <select value={config.deepseekModel} onChange={(e) => setConfig({ ...config, deepseekModel: e.target.value })} className={inputClasses}>
-                    <option value="deepseek-chat">DeepSeek Chat</option>
-                    <option value="deepseek-coder">DeepSeek Coder</option>
-                  </select>
-                </div>
-                <div className="sm:col-span-2">
-                  <label className="block text-xs text-slate-500 mb-1.5">Base URL</label>
-                  <input type="text" value={config.deepseekBaseUrl} onChange={(e) => setConfig({ ...config, deepseekBaseUrl: e.target.value })} className={inputClasses} />
-                </div>
-              </div>
-            </div>
-
-            {/* OpenAI */}
-            <div className="bg-white rounded-2xl border border-slate-200 p-5">
-              <div className="flex items-center justify-between mb-4">
-                <div className="flex items-center gap-3">
-                  <div className="w-9 h-9 rounded-xl bg-blue-100 flex items-center justify-center">
-                    <Bot className="w-4 h-4 text-blue-600" />
-                  </div>
-                  <div>
-                    <h3 className="font-medium text-slate-900">OpenAI</h3>
-                    <p className="text-xs text-slate-500">GPT-4 系列</p>
-                  </div>
-                </div>
-                <button onClick={() => handleTestConnection('openai')} disabled={loading} className="px-3 py-1.5 rounded-lg bg-slate-100 text-slate-600 text-xs font-medium hover:bg-slate-200">
-                  测试连接
-                </button>
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs text-slate-500 mb-1.5">API Key</label>
-                  <div className="relative">
-                    <input type={showSecrets.openai ? 'text' : 'password'} value={config.openaiApiKey} onChange={(e) => setConfig({ ...config, openaiApiKey: e.target.value })} placeholder="sk-..." className={inputClasses + " pr-10"} />
-                    <button onClick={() => setShowSecrets(prev => ({ ...prev, openai: !prev.openai }))} className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600">
-                      {showSecrets.openai ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                    </button>
-                  </div>
-                </div>
-                <div>
-                  <label className="block text-xs text-slate-500 mb-1.5">Model</label>
-                  <select value={config.openaiModel} onChange={(e) => setConfig({ ...config, openaiModel: e.target.value })} className={inputClasses}>
-                    <option value="gpt-5-nano [渠道id:33][輸出3k上限]">GPT-5 Nano（渠道33）</option>
-                    <option value="gpt-5-nano">GPT-5 Nano（通用别名）</option>
-                    <option value="claude-sonnet-4.5">Claude Sonnet 4.5</option>
-                    <option value="moonshotai/kimi-k2-thinking">Kimi K2 Thinking</option>
-                    <option value="gemini-2.5-flash">Gemini 2.5 Flash</option>
-                    <option value="gpt-4-turbo-preview">GPT-4 Turbo</option>
-                  </select>
-                </div>
-                <div className="sm:col-span-2">
-                  <label className="block text-xs text-slate-500 mb-1.5">Base URL</label>
-                  <input type="text" value={config.openaiBaseUrl} onChange={(e) => setConfig({ ...config, openaiBaseUrl: e.target.value })} className={inputClasses} />
-                </div>
-              </div>
-            </div>
-
-            {/* Gemini */}
-            <div className="bg-white rounded-2xl border border-slate-200 p-5">
-              <div className="flex items-center gap-3 mb-4">
-                <div className="w-9 h-9 rounded-xl bg-emerald-100 flex items-center justify-center">
-                  <Bot className="w-4 h-4 text-emerald-600" />
-                </div>
-                <div>
-                  <h3 className="font-medium text-slate-900">Gemini</h3>
-                  <p className="text-xs text-slate-500">Google AI</p>
-                </div>
-              </div>
-              <div>
-                <label className="block text-xs text-slate-500 mb-1.5">API Key</label>
-                <div className="relative">
-                  <input type={showSecrets.gemini ? 'text' : 'password'} value={config.geminiApiKey} onChange={(e) => setConfig({ ...config, geminiApiKey: e.target.value })} placeholder="AIza..." className={inputClasses + " pr-10"} />
-                  <button onClick={() => setShowSecrets(prev => ({ ...prev, gemini: !prev.gemini }))} className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600">
-                    {showSecrets.gemini ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                  </button>
-                </div>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* 微信配置 */}
-        {activeTab === 'wechat' && (
-          <div className="bg-white rounded-2xl border border-slate-200 p-5">
-            <div className="flex items-center gap-3 mb-4">
-              <div className="w-9 h-9 rounded-xl bg-green-100 flex items-center justify-center">
-                <MessageCircle className="w-4 h-4 text-green-600" />
-              </div>
-              <div>
-                <h3 className="font-medium text-slate-900">微信公众号</h3>
-                <p className="text-xs text-slate-500">用于自动发布文章到公众号草稿箱</p>
-              </div>
-            </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div>
-                <label className="block text-xs text-slate-500 mb-1.5">App ID</label>
-                <input type="text" value={config.wechatAppId} onChange={(e) => setConfig({ ...config, wechatAppId: e.target.value })} placeholder="wx..." className={inputClasses} />
-              </div>
-              <div>
-                <label className="block text-xs text-slate-500 mb-1.5">App Secret</label>
-                <div className="relative">
-                  <input type={showSecrets.wechat ? 'text' : 'password'} value={config.wechatAppSecret} onChange={(e) => setConfig({ ...config, wechatAppSecret: e.target.value })} placeholder="..." className={inputClasses + " pr-10"} />
-                  <button onClick={() => setShowSecrets(prev => ({ ...prev, wechat: !prev.wechat }))} className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600">
-                    {showSecrets.wechat ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                  </button>
-                </div>
-              </div>
-            </div>
-            <div className="mt-4 p-3 rounded-xl bg-green-50 text-sm text-green-700">
-              配置后可直接发布文章到公众号草稿箱
-            </div>
-          </div>
-        )}
-
-        {/* 图片生成配置 */}
-        {activeTab === 'image' && (
-          <div className="space-y-4">
-            <div className="bg-white rounded-2xl border border-slate-200 p-5">
-              <div className="flex items-center justify-between mb-4">
-                <div className="flex items-center gap-3">
-                  <div className="w-9 h-9 rounded-xl bg-purple-100 flex items-center justify-center">
-                    <Wand2 className="w-4 h-4 text-purple-600" />
-                  </div>
-                  <div>
-                    <h3 className="font-medium text-slate-900">图片生成配置</h3>
-                    <p className="text-xs text-slate-500">配置AI图片生成服务</p>
-                  </div>
-                </div>
-                <div className="flex items-center gap-2">
-                  {imageProviders.length === 0 && (
-                    <button onClick={handleQuickSetup} disabled={loading} className="px-3 py-1.5 rounded-lg bg-purple-500 text-white text-xs font-medium hover:bg-purple-600">
-                      快速设置
-                    </button>
-                  )}
-                  <button onClick={() => setShowAddProvider(true)} className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-100 text-slate-700 text-xs font-medium hover:bg-slate-200">
-                    <Plus className="w-3.5 h-3.5" />
-                    添加
-                  </button>
-                </div>
-              </div>
-
-              {/* 提供商列表 */}
-              {imageProviders.length === 0 ? (
-                <div className="text-center py-8">
-                  <ImageIcon className="w-10 h-10 text-slate-300 mx-auto mb-3" />
-                  <p className="text-slate-500 text-sm mb-3">暂无图片生成配置</p>
-                  <button onClick={handleQuickSetup} className="px-4 py-2 rounded-xl bg-purple-500 text-white text-sm font-medium hover:bg-purple-600">
-                    快速设置
-                  </button>
-                </div>
-              ) : (
-                <div className="space-y-2">
-                  {imageProviders.map((provider) => (
-                    <div key={provider.id} className="flex items-center justify-between p-3 rounded-xl bg-slate-50">
-                      <div className="flex items-center gap-3">
-                        <div className={`w-8 h-8 rounded-lg flex items-center justify-center ${provider.is_default ? 'bg-purple-100' : 'bg-slate-200'}`}>
-                          <ImageIcon className={`w-4 h-4 ${provider.is_default ? 'text-purple-600' : 'text-slate-400'}`} />
-                        </div>
+            <section className="rounded-2xl border border-slate-200 bg-white p-6">
+              <h2 className="text-lg font-semibold text-slate-900">图片生成提供商</h2>
+              <p className="mt-1 text-sm text-slate-600">默认链路：Pollinations 主图源，Pexels 次级图库，通义万相第三。Pexels / 通义只需 API Key，调用地址由系统固定。新密钥会加密保存，刷新后只显示是否已配置。</p>
+              <div className="mt-4 space-y-4">
+                {imageProviders.length === 0 ? <p className="text-sm text-slate-500">尚无图片提供商配置。</p> : imageProviders.map((provider) => {
+                  const draft = imageProviderDrafts[provider.id]
+                  if (!draft) return null
+                  const keyNotRequired = !imageProviderNeedsApiKey(provider.provider_type)
+                  const stockImage = isStockImageProvider(provider.provider_type)
+                  const tongyiImage = isTongyiImageProvider(provider.provider_type)
+                  const pendingKey = Boolean((imageProviderKeys[provider.id] || "").trim())
+                  const isSavingProvider = savingImageProviderId === provider.id
+                  const isTestingProvider = testingImageProviderId === provider.id
+                  return (
+                    <article key={provider.id} className="rounded-xl border border-slate-200 bg-slate-50 p-4">
+                      <div className="flex flex-wrap items-start justify-between gap-3">
                         <div>
-                          <div className="flex items-center gap-2">
-                            <span className="font-medium text-slate-900 text-sm">{provider.name}</span>
-                            {provider.is_default && <span className="px-1.5 py-0.5 rounded bg-yellow-100 text-yellow-700 text-xs">默认</span>}
-                          </div>
-                          <span className="text-xs text-slate-500">{provider.provider_type}</span>
+                          <h3 className="font-semibold text-slate-900">{provider.name}</h3>
+                          <p className="mt-0.5 text-xs text-slate-500">{provider.provider_type}</p>
                         </div>
+                        <span className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium ${provider.configured ? "bg-emerald-100 text-emerald-700" : "bg-amber-100 text-amber-700"}`}>
+                          <KeyRound className="h-3.5 w-3.5" />
+                          {keyNotRequired ? "无需密钥" : provider.configured ? "密钥已配置" : "密钥未配置"}
+                        </span>
                       </div>
-                      <div className="flex items-center gap-1">
-                        <button onClick={() => handleTestProvider(provider.id)} className="p-1.5 rounded-lg hover:bg-slate-200 text-slate-400 hover:text-slate-600">
-                          <TestTube className="w-4 h-4" />
-                        </button>
-                        {!provider.is_default && (
-                          <button onClick={() => handleSetDefault(provider.id)} className="p-1.5 rounded-lg hover:bg-yellow-50 text-slate-400 hover:text-yellow-600">
-                            <Star className="w-4 h-4" />
-                          </button>
-                        )}
-                        <button onClick={() => handleDeleteProvider(provider.id)} className="p-1.5 rounded-lg hover:bg-red-50 text-slate-400 hover:text-red-500">
-                          <Trash2 className="w-4 h-4" />
-                        </button>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
 
-            {/* 推荐配置 */}
-            <div className="bg-gradient-to-r from-purple-50 to-pink-50 rounded-2xl p-5">
-              <h4 className="text-sm font-medium text-slate-900 mb-3">推荐配置</h4>
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                {[
-                  { name: 'Pollinations.ai', desc: '完全免费，无需Key', tags: ['推荐', '免费'] },
-                  { name: '通义万相', desc: '阿里云，支持中文', tags: ['推荐', '中文'] },
-                  { name: 'Pexels', desc: '免费高质量图库', tags: ['推荐', '真实图片'] },
-                ].map((item, idx) => (
-                  <div key={idx} className="bg-white rounded-xl p-3 border border-purple-100">
-                    <div className="flex gap-1 mb-2">
-                      {item.tags.map((tag, i) => (
-                        <span key={i} className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-600 text-xs">{tag}</span>
-                      ))}
-                    </div>
-                    <h5 className="font-medium text-slate-900 text-sm">{item.name}</h5>
-                    <p className="text-xs text-slate-500">{item.desc}</p>
-                  </div>
-                ))}
+                      {stockImage && (
+                        <p className="mt-3 rounded-lg bg-white px-3 py-2 text-xs leading-5 text-slate-600">
+                          固定调用 <code className="rounded bg-slate-100 px-1">GET https://api.pexels.com/v1/search</code>
+                          ，请求头 <code className="rounded bg-slate-100 px-1">Authorization: API_KEY</code>
+                          。不要填 Base URL / 模型 / Bearer，也不要把文档页 URL 填进 Key。
+                        </p>
+                      )}
+                      {tongyiImage && (
+                        <p className="mt-3 rounded-lg bg-white px-3 py-2 text-xs leading-5 text-slate-600">
+                          固定调用 <code className="rounded bg-slate-100 px-1">POST https://dashscope.aliyuncs.com/api/v1/services/aigc/text2image/image-synthesis</code>
+                          ，请求头 <code className="rounded bg-slate-100 px-1">Authorization: Bearer API_KEY</code>
+                          ，再轮询 <code className="rounded bg-slate-100 px-1">GET /api/v1/tasks/&#123;task_id&#125;</code>
+                          。Key 来自阿里云百炼/DashScope，不要填文档 URL。
+                        </p>
+                      )}
+
+                      <div className="mt-4 grid gap-3 md:grid-cols-2">
+                        <label className="text-sm font-medium text-slate-700">名称
+                          <input value={draft.name} onChange={(event) => updateImageProviderDraft(provider.id, { name: event.target.value })} className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-slate-900" />
+                        </label>
+                        <label className="text-sm font-medium text-slate-700">优先级
+                          <input type="number" value={draft.priority} onChange={(event) => updateImageProviderDraft(provider.id, { priority: event.target.value })} className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-slate-900" />
+                        </label>
+                        {!stockImage && !tongyiImage && (
+                          <>
+                            <label className="text-sm font-medium text-slate-700 md:col-span-2">Base URL
+                              <input value={draft.base_url} onChange={(event) => updateImageProviderDraft(provider.id, { base_url: event.target.value })} placeholder="由服务商提供的 API 地址" className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-slate-900 placeholder:text-slate-400" />
+                            </label>
+                            <label className="text-sm font-medium text-slate-700">模型
+                              <input value={draft.model} onChange={(event) => updateImageProviderDraft(provider.id, { model: event.target.value })} placeholder="模型 ID" className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-slate-900 placeholder:text-slate-400" />
+                            </label>
+                          </>
+                        )}
+                        {tongyiImage && (
+                          <label className="text-sm font-medium text-slate-700 md:col-span-2">模型
+                            <select value={TONGYI_MODELS.some((item) => item.id === draft.model) ? draft.model : "wanx2.1-t2i-turbo"} onChange={(event) => updateImageProviderDraft(provider.id, { model: event.target.value })} className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-slate-900">
+                              {TONGYI_MODELS.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+                            </select>
+                          </label>
+                        )}
+                        <label className={`text-sm font-medium text-slate-700 ${stockImage || tongyiImage ? "md:col-span-2" : ""}`}>API Key
+                          <input type="password" autoComplete="off" disabled={keyNotRequired} value={imageProviderKeys[provider.id] || ""} onChange={(event) => setImageProviderKeys((current) => ({ ...current, [provider.id]: event.target.value }))} placeholder={keyNotRequired ? "该渠道无需 API Key" : provider.configured ? "留空保留已保存密钥" : stockImage ? "只填 Pexels API Key，不要填 URL" : tongyiImage ? "只填 DashScope API Key，不要填 URL" : "填写服务商 API Key"} className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-slate-900 placeholder:text-slate-400 disabled:bg-slate-100" />
+                        </label>
+                        <label className="text-sm font-medium text-slate-700">宽度
+                          <input type="number" min="100" value={draft.width} onChange={(event) => updateImageProviderDraft(provider.id, { width: event.target.value })} className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-slate-900" />
+                        </label>
+                        <label className="text-sm font-medium text-slate-700">高度
+                          <input type="number" min="100" value={draft.height} onChange={(event) => updateImageProviderDraft(provider.id, { height: event.target.value })} className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-slate-900" />
+                        </label>
+                        <label className="text-sm font-medium text-slate-700 md:col-span-2">风格
+                          <input value={draft.style} onChange={(event) => updateImageProviderDraft(provider.id, { style: event.target.value })} placeholder="professional" className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-slate-900 placeholder:text-slate-400" />
+                        </label>
+                      </div>
+
+                      <div className="mt-4 flex flex-wrap items-center gap-4">
+                        <label className="inline-flex items-center gap-2 text-sm text-slate-700">
+                          <input type="checkbox" checked={draft.is_enabled} onChange={(event) => updateImageProviderDraft(provider.id, { is_enabled: event.target.checked })} className="h-4 w-4 rounded border-slate-300 text-blue-600" /> 已启用
+                        </label>
+                        <label className="inline-flex items-center gap-2 text-sm text-slate-700">
+                          <input type="checkbox" checked={draft.is_default} onChange={(event) => updateImageProviderDraft(provider.id, { is_default: event.target.checked })} className="h-4 w-4 rounded border-slate-300 text-blue-600" /> 默认渠道
+                        </label>
+                      </div>
+
+                      <div className="mt-4 flex flex-wrap gap-2">
+                        <button onClick={() => void saveImageProvider(provider)} disabled={isSavingProvider || isTestingProvider} className="inline-flex items-center gap-2 rounded-lg bg-night px-3 py-2 text-sm font-medium text-white hover:bg-night/90 disabled:opacity-60">
+                          {isSavingProvider ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />} 保存
+                        </button>
+                        <button onClick={() => void testImageProvider(provider)} disabled={isSavingProvider || isTestingProvider || (!provider.configured && !keyNotRequired && !pendingKey)} className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-60">
+                          {isTestingProvider ? <Loader2 className="h-4 w-4 animate-spin" /> : <TestTube2 className="h-4 w-4" />} 测试连接
+                        </button>
+                        {!keyNotRequired && provider.configured && (
+                          <button onClick={() => void saveImageProvider(provider, true)} disabled={isSavingProvider || isTestingProvider} className="rounded-lg px-3 py-2 text-sm font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-60">清除 API Key</button>
+                        )}
+                      </div>
+                    </article>
+                  )
+                })}
               </div>
-            </div>
-          </div>
+            </section>
+          </>
         )}
       </div>
-
-      {/* 添加配置弹窗 */}
-      {showAddProvider && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-          <div className="absolute inset-0 bg-black/40 backdrop-blur-sm" onClick={() => setShowAddProvider(false)} />
-          <div className="relative w-full max-w-md bg-white rounded-2xl p-5">
-            <div className="flex items-center justify-between mb-4">
-              <h3 className="font-semibold text-slate-900">添加图片生成配置</h3>
-              <button onClick={() => setShowAddProvider(false)} className="p-1.5 rounded-lg hover:bg-slate-100">
-                <EyeOff className="w-4 h-4 text-slate-500" />
-              </button>
-            </div>
-
-            <div className="space-y-3">
-              <div>
-                <label className="block text-xs text-slate-500 mb-1.5">提供商类型</label>
-                <select
-                  value={newProvider.provider_type}
-                  onChange={(e) => {
-                    const selectedType = providerTypes.find(p => p.type === e.target.value)
-                    setNewProvider({ ...newProvider, provider_type: e.target.value, name: selectedType?.name || '' })
-                  }}
-                  className={inputClasses}
-                >
-                  {providerTypes.map((type) => (
-                    <option key={type.type} value={type.type}>
-                      {type.recommended ? '⭐ ' : ''}{type.name} {type.requires_config ? '' : '(免费)'}
-                    </option>
-                  ))}
-                </select>
-                <p className="mt-1 text-xs text-slate-500">{providerTypes.find(p => p.type === newProvider.provider_type)?.description}</p>
-              </div>
-
-              <div>
-                <label className="block text-xs text-slate-500 mb-1.5">配置名称</label>
-                <input type="text" value={newProvider.name} onChange={(e) => setNewProvider({ ...newProvider, name: e.target.value })} className={inputClasses} />
-              </div>
-
-              {providerTypes.find(p => p.type === newProvider.provider_type)?.requires_config && (
-                <div>
-                  <label className="block text-xs text-slate-500 mb-1.5">API Key</label>
-                  <input type="password" value={newProvider.api_key} onChange={(e) => setNewProvider({ ...newProvider, api_key: e.target.value })} placeholder="sk-..." className={inputClasses} />
-                </div>
-              )}
-
-              <div className="flex items-center gap-2">
-                <input type="checkbox" id="is_default" checked={newProvider.is_default} onChange={(e) => setNewProvider({ ...newProvider, is_default: e.target.checked })} className="w-4 h-4 rounded border-slate-300" />
-                <label htmlFor="is_default" className="text-sm text-slate-600">设为默认提供商</label>
-              </div>
-
-              <div className="flex justify-end gap-2 pt-3">
-                <button onClick={() => setShowAddProvider(false)} className="px-4 py-2 rounded-xl bg-slate-100 text-slate-700 text-sm font-medium hover:bg-slate-200">取消</button>
-                <button onClick={handleAddProvider} disabled={loading} className="px-4 py-2 rounded-xl bg-purple-500 text-white text-sm font-medium hover:bg-purple-600 disabled:opacity-50">
-                  {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : '添加'}
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-    </div>
+    </main>
   )
 }

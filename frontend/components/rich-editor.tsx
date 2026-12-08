@@ -5,14 +5,17 @@
 
 'use client'
 
+import { API_URL, apiFetch } from '@/lib/api'
+
 import { useEditor, EditorContent, BubbleMenu, FloatingMenu } from '@tiptap/react'
 import StarterKit from '@tiptap/starter-kit'
-import { 
-  Bold, 
-  Italic, 
-  List, 
-  ListOrdered, 
-  Quote, 
+import Image from '@tiptap/extension-image'
+import {
+  Bold,
+  Italic,
+  List,
+  ListOrdered,
+  Quote,
   Link as LinkIcon,
   Image as ImageIcon,
   Heading1,
@@ -28,18 +31,29 @@ interface RichEditorProps {
   content: string
   onChange: (content: string) => void
   placeholder?: string
+  className?: string
+  minHeightClassName?: string
 }
 
 export default function RichEditor({ 
   content, 
   onChange, 
-  placeholder = '开始写作...' 
+  placeholder = '开始写作...',
+  className = '',
+  minHeightClassName = 'min-h-[min(52dvh,520px)]',
 }: RichEditorProps) {
   const [isFullscreen, setIsFullscreen] = useState(false)
 
   const editor = useEditor({
     extensions: [
       StarterKit,
+      Image.configure({
+        inline: true,
+        allowBase64: true,
+        HTMLAttributes: {
+          class: 'max-w-full h-auto',
+        },
+      }),
     ],
     content,
     onUpdate: ({ editor }) => {
@@ -65,7 +79,7 @@ export default function RichEditor({
     formData.append('file', file)
 
     try {
-      const response = await fetch('/api/upload', {
+      const response = await apiFetch(`${API_URL}/api/upload`, {
         method: 'POST',
         body: formData,
       })
@@ -123,7 +137,7 @@ export default function RichEditor({
 
   return (
     <div 
-      className={`border rounded-lg overflow-hidden ${isFullscreen ? 'fixed inset-0 z-50 bg-white' : ''}`}
+      className={`border border-slate-200 rounded-xl overflow-hidden bg-white ${isFullscreen ? 'fixed inset-0 z-50 bg-white' : ''} ${className}`}
       onDrop={handleDrop}
       onDragOver={(e) => e.preventDefault()}
     >
@@ -215,7 +229,9 @@ export default function RichEditor({
       {/* 编辑器内容 */}
       <EditorContent 
         editor={editor} 
-        className={`prose max-w-none p-4 ${isFullscreen ? 'h-[calc(100vh-60px)] overflow-y-auto' : 'min-h-[300px]'}`}
+        className={`prose prose-slate max-w-none p-4 sm:p-5 focus:outline-none ${
+          isFullscreen ? 'h-[calc(100dvh-60px)] overflow-y-auto' : `${minHeightClassName} overflow-y-auto`
+        }`}
       />
 
       {/* 气泡菜单 */}

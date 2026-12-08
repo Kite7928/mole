@@ -29,6 +29,8 @@ export interface HotNewsItem {
   canCreateArticle?: boolean
 }
 
+export type HotspotFeedScope = 'cat' | 'beach'
+
 export interface HotspotFilters {
   query: string
   source: string
@@ -36,6 +38,8 @@ export interface HotspotFilters {
   maxScore: number
   timeRange: HotspotTimeRange
   sortBy: HotspotSortBy
+  /** cat：拾贝猫日更默认可写池；beach：全源宽榜 */
+  feedScope?: HotspotFeedScope
 }
 
 export interface WritingRecommendation {

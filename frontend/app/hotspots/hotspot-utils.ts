@@ -24,6 +24,7 @@ const SOURCE_LOGOS: Record<string, string> = {
   reddit: '🟠',
   bluesky: '☁️',
   x_rss: '🐦',
+  search_suggest: '🔎',
 }
 
 const SOURCE_NAMES: Record<string, string> = {
@@ -37,6 +38,7 @@ const SOURCE_NAMES: Record<string, string> = {
   reddit: 'Reddit',
   bluesky: 'Bluesky',
   x_rss: 'X/RSSHub',
+  search_suggest: '搜索需求',
   ithome: 'IT之家',
   huxiu: '虎嗅',
   infoq: 'InfoQ',
@@ -58,22 +60,26 @@ const TIME_RANGE_MS: Record<Exclude<HotspotFilters['timeRange'], 'all'>, number>
   '7d': 7 * 24 * 60 * 60 * 1000,
 }
 
-/** 古典滤镜关键词 → 角度标签（规则向，无模型依赖） */
+/** 古典滤镜关键词 → 角度标签（规则向，无模型依赖）
+ *  定位：博览群书的人写今事——标签只提示「可借哪类古典武器」，
+ *  不把消费/体验题误标成制度兴衰。
+ */
 const CLASSIC_RULES: Array<{ tag: ClassicAngleTag; weight: number; patterns: RegExp[] }> = [
   {
     tag: '人物对照',
-    weight: 22,
+    weight: 24,
     patterns: [
       /人物|名将|帝王|皇帝|首相|总统|主席|CEO|老板|创始人|宰相|将军|英雄|奸臣|忠臣|政治家|领袖/,
-      /对照|对比|像|如同|仿佛/,
+      /对照|对比|像|如同|仿佛|知音|心声|选手|搭配|体验|开箱|测评|好物|音箱|耳机/,
     ],
   },
   {
     tag: '朝代隐喻',
-    weight: 20,
+    weight: 16,
     patterns: [
-      /朝代|王朝|帝国|兴亡|更迭|盛世|乱世|崩溃|瓦解|崛起|衰落|中兴/,
-      /秦|汉|唐|宋|明|清|罗马|拜占庭/,
+      // 仅当文本真有兴亡/王朝语义；单独「换代/进化」不够
+      /朝代|王朝|帝国|兴亡|更迭|盛世|乱世|崩溃|瓦解|中兴|末世/,
+      /秦制|汉唐|两宋|大明|大清|罗马|拜占庭/,
     ],
   },
   {
@@ -89,7 +95,7 @@ const CLASSIC_RULES: Array<{ tag: ClassicAngleTag; weight: number; patterns: Reg
     weight: 20,
     patterns: [
       /制度|改革|变法|政策|法规|监管|税|科举|官僚|吏治|腐败|反腐|集权|分权/,
-      /治理|行政|体制|机制|规则|秩序/,
+      /治理|行政|体制|法案|合规|牌照|部委/,
     ],
   },
   {
@@ -97,7 +103,7 @@ const CLASSIC_RULES: Array<{ tag: ClassicAngleTag; weight: number; patterns: Reg
     weight: 18,
     patterns: [
       /道德|伦理|正义|公义|忠|义|仁|廉|贪|耻辱|脸面|气节|操守|底线/,
-      /争议|两难|取舍|代价|牺牲|良心/,
+      /争议|两难|取舍|代价|牺牲|良心|人设|翻车/,
     ],
   },
 ]
@@ -106,6 +112,23 @@ const SENSITIVE_PATTERNS = [
   /爆炸|血腥|色情|赌博|毒品|自杀|恐怖袭击/,
   /内幕交易|造假上市|传销/,
 ]
+
+/** 拾贝猫不叼：无结构热、纯盘面、当天必反转。道德争议/人设翻车不在此列。 */
+const FORBIDDEN_TOPIC_PATTERNS = [
+  /地震|空难|矿难|遇难|伤亡人数|火灾现场|爆炸事故/,
+  /涨停|跌停|北向资金|今日股市|收盘点位|板块轮动/,
+  /比分直播|进球集锦|赛后评分/,
+  /恋情曝光|复合传闻|出轨|离婚传闻|生子爆料/,
+  /网传|疑似|尚未证实|爆料称(?!.*致歉)/,
+]
+
+export const CAT_FEED_MIN_WRITE_SCORE = 55
+
+export function isForbiddenTopic(title: string, summary = ''): boolean {
+  const text = `${title} ${summary}`
+  return FORBIDDEN_TOPIC_PATTERNS.some((pattern) => pattern.test(text))
+    || SENSITIVE_PATTERNS.some((pattern) => pattern.test(text))
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null
@@ -161,7 +184,7 @@ export function scoreClassicFit(title: string, summary = ''): {
 } {
   const text = `${title} ${summary}`
   const tags: ClassicAngleTag[] = []
-  let raw = 42
+  let raw = 28
 
   for (const rule of CLASSIC_RULES) {
     const hit = rule.patterns.some((pattern) => pattern.test(text))
@@ -213,6 +236,9 @@ export function computeWriteScore(
   const text = `${title} ${summary}`
   if (SENSITIVE_PATTERNS.some((pattern) => pattern.test(text))) {
     score -= 25
+  }
+  if (isForbiddenTopic(title, summary)) {
+    score -= 30
   }
 
   return clampScore(score)
@@ -362,7 +388,7 @@ export function filterAndSortHotspots(
   const query = filters.query.trim().toLocaleLowerCase()
   const filtered = items.filter((item) => {
     if (!matchesQuery(item, query)) return false
-    if (filters.source !== 'all' && item.source !== filters.source && item.sourceName !== filters.source) return false
+    if (filters.source !== 'all' && item.source !== filters.source) return false
     // min/max 默认对可写分生效，更贴合「今日可写」
     const scoreForFilter = filters.sortBy === 'hot' ? item.hotScore : item.writeScore
     if (scoreForFilter < filters.minScore || scoreForFilter > filters.maxScore) return false
@@ -370,6 +396,12 @@ export function filterAndSortHotspots(
     if (filters.timeRange !== 'all') {
       const newsTime = getNewsTime(item)
       if (!newsTime || now - newsTime > TIME_RANGE_MS[filters.timeRange] || now - newsTime < 0) return false
+    }
+
+    if (filters.feedScope !== 'beach') {
+      if (item.canCreateArticle === false) return false
+      if (isForbiddenTopic(item.title, item.summary)) return false
+      if (item.writeScore < CAT_FEED_MIN_WRITE_SCORE) return false
     }
 
     return true

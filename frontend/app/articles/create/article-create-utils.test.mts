@@ -3,6 +3,7 @@ import test from 'node:test'
 import {
   appendDraftHistory,
   buildClassicAngleOptions,
+  buildComplianceGateMessage,
   buildDraftFingerprint,
   buildServerDraftFingerprint,
   buildSensitiveHighlightHtml,
@@ -23,6 +24,7 @@ import {
   parseServerEditBackup,
   prepareContentForEditor,
   resolveWorkbenchTargetFromIssue,
+  resolveAdaptiveMaxImages,
   sourceCheckKindLabel,
   summarizeDiff,
   uniqueSensitiveWords,
@@ -42,6 +44,37 @@ test('classic angles ordered by tags', () => {
   const options = buildClassicAngleOptions('某监管改革引发争议', ['制度兴衰', '道德困境'])
   assert.equal(options.length, 3)
   assert.equal(options[0].id, 'institution')
+  assert.equal(options[0].label, '潮向变了')
+})
+
+test('classic angles: lifestyle speaker topic prefers person over dynasty tag', () => {
+  const title = '角落新声｜桌面音箱进化史：换了 4 套搭配，我才明白自己的「心声」'
+  const options = buildClassicAngleOptions(title, ['朝代隐喻'])
+  assert.equal(options[0].id, 'person')
+  assert.ok(options.some((item) => item.id === 'institution'))
+})
+
+test('classic angles: policy topic prefers institution', () => {
+  const options = buildClassicAngleOptions('多部委联合发布监管新规，反腐与吏治改革引关注', ['制度兴衰'])
+  assert.equal(options[0].id, 'institution')
+})
+
+test('resolveAdaptiveMaxImages tiers', () => {
+  // 产品契约「封面 + 总模型/自测/对照」：短文保底 4 张，长文 5 张
+  assert.equal(resolveAdaptiveMaxImages(500), 4)
+  assert.equal(resolveAdaptiveMaxImages(1500), 4)
+  assert.equal(resolveAdaptiveMaxImages(3000), 5)
+})
+
+test('buildComplianceGateMessage formats blocks', () => {
+  const msg = buildComplianceGateMessage({
+    blocking_issues: ['缺资质'],
+    required_qualifications: ['医疗广告审查'],
+    warnings: ['含促销用语'],
+  })
+  assert.match(msg, /缺资质/)
+  assert.match(msg, /医疗广告审查/)
+  assert.match(msg, /含促销用语/)
 })
 
 test('markdownToEditorHtml converts headings and lists', () => {

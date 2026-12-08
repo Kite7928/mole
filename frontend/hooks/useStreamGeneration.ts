@@ -4,7 +4,7 @@
  */
 
 import { useState, useCallback, useRef, useEffect } from 'react'
-import { API_URL } from '@/lib/api'
+import { API_URL, apiFetch } from '@/lib/api'
 
 export interface StreamGenerationOptions {
   topic: string
@@ -68,7 +68,7 @@ export function useStreamGeneration(): UseStreamGenerationReturn {
     // 使用fetch API而不是EventSource，以便支持POST请求
     const generate = async () => {
       try {
-        const response = await fetch(`${API_URL}/api/ai-stream/stream-generate`, {
+        const response = await apiFetch(`${API_URL}/api/ai-stream/stream-generate`, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',

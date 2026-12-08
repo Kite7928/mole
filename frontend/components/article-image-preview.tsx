@@ -272,7 +272,7 @@ export function ImagePositionList({ positions, onReorder, onToggle }: ImagePosit
           <div className="flex items-center gap-2">
             <span className={`px-2 py-1 rounded text-xs ${
               position.type === 'cover'
-                ? 'bg-purple-100 text-purple-700'
+                ? 'bg-brand-muted text-night'
                 : 'bg-blue-100 text-blue-700'
             }`}>
               {position.type === 'cover' ? '封面' : '段落'}

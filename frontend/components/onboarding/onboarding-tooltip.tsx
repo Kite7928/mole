@@ -169,7 +169,7 @@ export function OnboardingTooltip({
             <Button
               size="sm"
               onClick={onNext}
-              className="bg-blue-600 hover:bg-blue-700"
+              className="bg-night hover:bg-night/90"
             >
               {currentStep === totalSteps - 1 ? '完成' : '下一步'}
               {currentStep < totalSteps - 1 && <ArrowRight className="w-4 h-4 ml-1" />}
@@ -180,7 +180,7 @@ export function OnboardingTooltip({
         {/* 进度条 */}
         <div className="h-1 bg-white/10 rounded-b-xl overflow-hidden">
           <div
-            className="h-full bg-gradient-to-r from-blue-500 to-purple-500 transition-all duration-300"
+            className="h-full bg-gradient-to-r from-night to-starlight transition-all duration-300"
             style={{ width: `${((currentStep + 1) / totalSteps) * 100}%` }}
           />
         </div>

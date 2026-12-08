@@ -2,7 +2,15 @@
 
 import { useState } from 'react'
 import { Star, TrendingUp, AlertCircle, CheckCircle, Loader2 } from 'lucide-react'
-import { API_URL } from '@/lib/api'
+import { scoreTitle as requestTitleScore } from '@/lib/api'
+
+interface TitleDemandSignal {
+  hit_words: string[]
+  bonus: number
+  ai_raw_score: number | null
+  source: string
+  trust_level: string
+}
 
 interface TitleScore {
   score: number
@@ -12,6 +20,7 @@ interface TitleScore {
     [key: string]: number
   }
   suggestions: string[]
+  demand_signal?: TitleDemandSignal | null
 }
 
 interface TitleScorerProps {
@@ -34,17 +43,7 @@ export default function TitleScorer({ title, topic }: TitleScorerProps) {
     setError('')
     
     try {
-      const response = await fetch(`${API_URL}/api/ai/score-title`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ title, topic })
-      })
-
-      if (!response.ok) {
-        throw new Error('评分失败')
-      }
-
-      const data = await response.json()
+      const data = await requestTitleScore(title, topic)
       setScore(data)
     } catch (err) {
       setError('评分服务暂时不可用，请稍后重试')
@@ -77,7 +76,7 @@ export default function TitleScorer({ title, topic }: TitleScorerProps) {
       <button
         onClick={handleScore}
         disabled={loading || !title.trim()}
-        className="flex items-center gap-2 px-4 py-2 bg-gradient-to-r from-indigo-600 to-purple-600 text-white rounded-lg hover:shadow-lg transition-all disabled:opacity-50 disabled:cursor-not-allowed"
+        className="flex items-center gap-2 px-4 py-2 bg-gradient-to-r from-night to-night-elevated text-white rounded-lg hover:shadow-lg transition-all disabled:opacity-50 disabled:cursor-not-allowed"
       >
         {loading ? (
           <>
@@ -146,6 +145,25 @@ export default function TitleScorer({ title, topic }: TitleScorerProps) {
             </div>
           </div>
 
+          {/* 搜索需求命中信号（透明权重：+4/词，上限+8，未命中不扣分） */}
+          {score.demand_signal && score.demand_signal.bonus > 0 && (
+            <div className="flex items-center gap-2 rounded-lg bg-emerald-50 px-3 py-2 text-xs text-emerald-800">
+              <span className="font-medium">搜索需求命中</span>
+              {score.demand_signal.hit_words.map((w) => (
+                <span key={w} className="rounded bg-emerald-100 px-1.5 py-0.5">{w}</span>
+              ))}
+              <span className="text-emerald-700">
+                +{score.demand_signal.bonus} 分
+                {score.demand_signal.ai_raw_score != null && (
+                  <>（AI 原始分 {score.demand_signal.ai_raw_score}）</>
+                )}
+              </span>
+              <span className="ml-auto text-emerald-600/70">
+                来源：{score.demand_signal.source}（{score.demand_signal.trust_level}）
+              </span>
+            </div>
+          )}
+
           {/* 进度条 */}
           <div className="space-y-2">
             <div className="flex justify-between text-sm">
@@ -166,13 +184,13 @@ export default function TitleScorer({ title, topic }: TitleScorerProps) {
           {score.suggestions.length > 0 && (
             <div className="space-y-2">
               <div className="text-sm font-medium text-slate-700 flex items-center gap-2">
-                <CheckCircle size={16} className="text-indigo-500" />
+                <CheckCircle size={16} className="text-star-trail" />
                 优化建议
               </div>
               <ul className="space-y-1.5">
                 {score.suggestions.map((suggestion, index) => (
                   <li key={index} className="text-sm text-slate-600 flex items-start gap-2">
-                    <span className="text-indigo-500 mt-0.5">•</span>
+                    <span className="text-star-trail mt-0.5">•</span>
                     {suggestion}
                   </li>
                 ))}

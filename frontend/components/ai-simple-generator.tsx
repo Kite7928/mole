@@ -18,7 +18,7 @@ import {
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Progress } from '@/components/ui/progress'
-import { API_URL } from '@/lib/api'
+import { generateContent, generateTitles } from '@/lib/api'
 
 interface AISimpleGeneratorProps {
   topic: string
@@ -60,21 +60,7 @@ export default function AISimpleGenerator({
       let finalTitle: string = title || ''
       if (!finalTitle) {
         setProgress(20)
-        const titleRes = await fetch(`${API_URL}/api/ai/generate-titles`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            topic,
-            count: 1,
-            model
-          })
-        })
-
-        if (!titleRes.ok) {
-          throw new Error('生成标题失败')
-        }
-
-        const titles = await titleRes.json()
+        const titles = await generateTitles(topic, 1, model)
         if (titles && titles.length > 0) {
           finalTitle = titles[0].title
           setGeneratedTitle(finalTitle)
@@ -90,26 +76,8 @@ export default function AISimpleGenerator({
       setStage('content')
       setProgress(40)
 
-      const contentRes = await fetch(`${API_URL}/api/ai/generate-content`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          topic,
-          title: finalTitle,
-          style,
-          length: 'medium',
-          model
-        })
-      })
-
-      if (!contentRes.ok) {
-        const errorData = await contentRes.json()
-        throw new Error(errorData.detail || '生成内容失败')
-      }
-
+      const result = await generateContent(topic, finalTitle, style, 'medium', model)
       setProgress(80)
-
-      const result = await contentRes.json()
       
       setGeneratedContent(result.content)
       setProgress(100)
@@ -144,9 +112,9 @@ export default function AISimpleGenerator({
   const getStatusDisplay = () => {
     if (error) return { icon: <AlertCircle className="w-5 h-5 text-red-500" />, text: '生成失败', color: 'text-red-400' }
     if (stage === 'complete') return { icon: <CheckCircle className="w-5 h-5 text-green-500" />, text: '生成完成', color: 'text-green-400' }
-    if (isGenerating && stage === 'title') return { icon: <Loader2 className="w-5 h-5 text-blue-500 animate-spin" />, text: '正在生成标题...', color: 'text-blue-400' }
-    if (isGenerating && stage === 'content') return { icon: <Loader2 className="w-5 h-5 text-blue-500 animate-spin" />, text: '正在生成内容...', color: 'text-blue-400' }
-    return { icon: <Sparkles className="w-5 h-5 text-purple-500" />, text: '准备就绪', color: 'text-gray-400' }
+    if (isGenerating && stage === 'title') return { icon: <Loader2 className="w-5 h-5 text-blue-500 animate-spin" />, text: '正在生成标题...', color: 'text-star-trail' }
+    if (isGenerating && stage === 'content') return { icon: <Loader2 className="w-5 h-5 text-blue-500 animate-spin" />, text: '正在生成内容...', color: 'text-star-trail' }
+    return { icon: <Sparkles className="w-5 h-5 text-starlight" />, text: '准备就绪', color: 'text-gray-400' }
   }
 
   const status = getStatusDisplay()

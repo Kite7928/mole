@@ -5,6 +5,8 @@
 
 'use client'
 
+import { apiFetch } from '@/lib/api'
+
 import { useState, useEffect, useRef, useCallback } from 'react'
 import {
   Search,
@@ -77,7 +79,7 @@ export default function SearchBox({
   // 加载热门关键词
   const loadPopularKeywords = async () => {
     try {
-      const response = await fetch(`${API_URL}/api/search/popular-keywords?limit=10`)
+      const response = await apiFetch(`${API_URL}/api/search/popular-keywords?limit=10`)
       if (response.ok) {
         const data = await response.json()
         if (data.success) {
@@ -112,7 +114,7 @@ export default function SearchBox({
     }
     
     try {
-      const response = await fetch(
+      const response = await apiFetch(
         `${API_URL}/api/search/suggestions?q=${encodeURIComponent(input)}&limit=5`
       )
       if (response.ok) {
@@ -134,7 +136,7 @@ export default function SearchBox({
     saveSearchHistory(searchQuery)
     
     try {
-      const response = await fetch(
+      const response = await apiFetch(
         `${API_URL}/api/search?q=${encodeURIComponent(searchQuery)}&limit=20`
       )
       

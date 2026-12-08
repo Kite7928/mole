@@ -32,7 +32,7 @@ export default function GzhThemePanel({
     <section className={`rounded-2xl border border-slate-200/90 bg-white p-4 shadow-sm ${className}`}>
       <div className="mb-2 flex items-center justify-between gap-2">
         <div className="flex items-center gap-1.5">
-          <Palette className="h-4 w-4 text-violet-600" />
+          <Palette className="h-4 w-4 text-night" />
           <h3 className="text-sm font-medium text-slate-800">排版主题</h3>
         </div>
         {onRefresh && (
@@ -40,7 +40,7 @@ export default function GzhThemePanel({
             type="button"
             onClick={onRefresh}
             disabled={rendering}
-            className="text-[11px] font-medium text-violet-700 hover:underline disabled:opacity-50"
+            className="text-[11px] font-medium text-night hover:underline disabled:opacity-50"
           >
             {rendering ? '渲染中…' : '刷新预览'}
           </button>
@@ -66,7 +66,7 @@ export default function GzhThemePanel({
                 onClick={() => onChange(theme.id)}
                 className={`rounded-xl border px-2.5 py-2 text-left transition-colors ${
                   active
-                    ? 'border-violet-300 bg-violet-50 shadow-sm'
+                    ? 'border-night/30 bg-brand-soft shadow-sm'
                     : 'border-slate-100 bg-slate-50/80 hover:border-slate-200 hover:bg-white'
                 }`}
                 title={theme.description}
