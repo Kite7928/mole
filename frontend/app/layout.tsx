@@ -1,23 +1,49 @@
-import type { Metadata } from 'next'
-import { Inter } from 'next/font/google'
+"use client"
+
 import './globals.css'
-
-const inter = Inter({ subsets: ['latin'] })
-
-export const metadata: Metadata = {
-  title: 'AI公众号自动写作助手 Pro',
-  description: '基于AI的智能微信公众号内容生成与发布系统',
-}
+import { useEffect } from 'react'
+import Notifications from '@/components/ui/notifications'
+import { AdminGate } from '@/components/auth/admin-gate'
+import { initGlobalClientErrorReporter } from '@/lib/client-error-reporter'
+import { initAnalytics } from '@/lib/analytics'
+import { initTheme } from '@/lib/theme-store'
+import { BRAND } from '@/lib/brand'
 
 export default function RootLayout({
   children,
 }: {
   children: React.ReactNode
 }) {
+  useEffect(() => {
+    initGlobalClientErrorReporter()
+    initAnalytics()
+    initTheme()
+    if (typeof document !== 'undefined') {
+      document.title = `${BRAND.name} · ${BRAND.tagline}`
+      const ensureIcon = (rel: string, href: string) => {
+        let link = document.querySelector(`link[rel="${rel}"]`) as HTMLLinkElement | null
+        if (!link) {
+          link = document.createElement('link')
+          link.rel = rel
+          document.head.appendChild(link)
+        }
+        link.href = href
+      }
+      ensureIcon('icon', '/favicon.svg')
+      ensureIcon('shortcut icon', '/favicon.svg')
+    }
+  }, [])
+
   return (
-    <html lang="zh-CN" className="dark">
-      <body className={inter.className}>
-        {children}
+    <html lang="zh-CN" suppressHydrationWarning>
+      <head>
+        <title>{`${BRAND.name} · ${BRAND.tagline}`}</title>
+        <meta name="description" content={BRAND.description} />
+        <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+      </head>
+      <body className="antialiased font-sans">
+        <AdminGate>{children}</AdminGate>
+        <Notifications />
       </body>
     </html>
   )

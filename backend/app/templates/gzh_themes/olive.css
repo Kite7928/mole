@@ -1,0 +1,49 @@
+/* gzh-design olive-journal · 橄榄手账 */
+#nice {
+  font-family: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  font-size: 15.5px;
+  line-height: 1.85;
+  color: #3d3a32;
+  letter-spacing: 0.03em;
+  max-width: 677px;
+  margin: 0 auto;
+  background: #fbfaf6;
+}
+#nice h1 {
+  font-size: 21px;
+  font-weight: 700;
+  color: #5c6b3a;
+  margin: 1.3em 0 0.8em;
+  text-align: center;
+}
+#nice h2 {
+  font-size: 17px;
+  font-weight: 700;
+  color: #5c6b3a;
+  margin: 1.5em 0 0.65em;
+  padding-left: 10px;
+  border-left: 4px solid #8a9a5b;
+}
+#nice h3 {
+  font-size: 15px;
+  font-weight: 700;
+  color: #6b7a45;
+  margin: 1.15em 0 0.5em;
+}
+#nice p { margin: 0.9em 0; text-align: justify; }
+#nice a { color: #5c6b3a; border-bottom: 1px solid #b7c49a; text-decoration: none; }
+#nice strong { color: #4a5630; font-weight: 700; }
+#nice blockquote {
+  margin: 1.1em 0;
+  padding: 0.75em 1em;
+  border-left: 3px solid #8a9a5b;
+  background: #f0f2e8;
+  color: #5a574c;
+}
+#nice ul, #nice ol { margin: 0.8em 0; padding-left: 1.55em; }
+#nice li { margin: 0.3em 0; }
+#nice code { background: #eef0e4; color: #4a5630; padding: 2px 5px; border-radius: 3px; font-size: 0.88em; }
+#nice pre { background: #2f3326; color: #e8ecd8; padding: 14px; border-radius: 6px; overflow-x: auto; }
+#nice pre code { background: transparent; color: #e8ecd8; }
+#nice img { max-width: 100% !important; height: auto !important; display: block; margin: 1.1em auto; border-radius: 4px; }
+#nice hr { border: none; border-top: 1px solid #c5cbb0; margin: 1.8em 0; }

@@ -1,0 +1,64 @@
+# M7 查询报表 — 与 Q-xx 一对一
+model_type: REPORT
+version: "1.0"
+domain: "公众号内容工作台"
+
+query_reports:
+  - id: REP-01
+    name: 今日可写
+    objectType: LIST_QUERY
+    behaviorRef: Hotspot_QueryWritable
+    sourceObjects: [{ objectRef: AGG-HOTSPOT-001, primary: true }]
+    resultColumns:
+      - { name: title, label: 标题 }
+      - { name: source, label: 来源 }
+      - { name: heatScore, label: 热度分 }
+      - { name: writeScore, label: 可写分, computed: true, notes: 查询时计算不落库 }
+      - { name: createdAt, label: 时间 }
+    defaultSort: "heatScore DESC"
+
+  - id: REP-02
+    name: 草稿箱
+    objectType: LIST_QUERY
+    behaviorRef: Article_QueryList
+    sourceObjects: [{ objectRef: AGG-ARTICLE-001, primary: true }]
+    resultColumns:
+      - { name: title, label: 标题 }
+      - { name: status, label: 状态 }
+      - { name: qualityCheckStatus, label: 质检 }
+      - { name: wechatDraftId, label: 草稿ID }
+
+  - id: REP-03
+    name: 文章详情
+    objectType: DETAIL_QUERY
+    behaviorRef: Article_QueryDetail
+    sourceObjects:
+      - { objectRef: AGG-ARTICLE-001, primary: true }
+      - { objectRef: AGG-IMAGE-JOB-001, primary: false }
+
+  - id: REP-04
+    name: 全文搜索
+    objectType: LIST_QUERY
+    behaviorRef: Article_Search
+    sourceObjects: [{ objectRef: AGG-ARTICLE-001, primary: true }]
+    notes: 非一级菜单，挂草稿箱/顶栏
+
+  - id: REP-05
+    name: 热点趋势
+    objectType: STAT_REPORT
+    behaviorRef: Hotspot_QueryTrend
+    sourceObjects: [{ objectRef: AGG-TREND-001, primary: true }]
+    aggregation: "GROUP BY source, hour"
+    notes: 挂 SCR-01 折叠区；含来源分布与热度分桶
+
+  - id: REP-06
+    name: 就绪检查
+    objectType: STAT_REPORT
+    behaviorRef: Config_QueryReadiness
+    sourceObjects:
+      - { objectRef: AGG-AI-PROVIDER-001, primary: false }
+      - { objectRef: AGG-IMG-PROVIDER-001, primary: false }
+      - { objectRef: AGG-CREDENTIAL-001, primary: false }
+    resultColumns:
+      - { name: readyCount, label: 已就绪 }
+      - { name: totalCount, label: 总项 }

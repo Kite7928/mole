@@ -12,6 +12,7 @@ eggs/
 .eggs/
 lib/
 lib64/
+!frontend/lib/
 parts/
 sdist/
 var/
@@ -71,6 +72,23 @@ Thumbs.db
 *.tmp
 *.temp
 .cache/
+*.backup
+*.bak
+nul
+temp/
+**/tmp/
+
+# Local runtime / verify outputs
+*.stderr.log
+*.stdout.log
+**/.next-auth-dev*.log
+backend/app.db.pre-*.bak
+
+# Local archives and generated assets
+archive/
+backend/uploads/
+uploads/
+frontend/tsconfig.tsbuildinfo
 
 # Docker
 .dockerignore
@@ -99,3 +117,11 @@ celerybeat.pid
 
 # Redis
 dump.rdb
+
+backend/app/api/wechat_fixed.py
+
+# AI 工具本地工作区（非项目工作区管理器 .trellis 保留跟踪）
+.agents/
+.codex/
+.claude/
+

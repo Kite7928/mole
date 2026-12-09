@@ -1,303 +1,340 @@
-from typing import Optional, Dict, Any, List
+"""
+微信发布服务（增强版）
+支持自动发布到微信公众号，包括图文消息、草稿、定时发布等
+"""
+
+from typing import Any, Dict, Optional
+
 import httpx
-from datetime import datetime, timedelta
+
 from ..core.config import settings
 from ..core.logger import logger
+from ..core.lazy_http import LazyAsyncClient
 
 
-class WeChatService:
-    """
-    WeChat official account API service.
-    """
+class WeChatPublishService:
+    """微信发布服务 - 增强版"""
 
-    def __init__(self, app_id: Optional[str] = None, app_secret: Optional[str] = None):
-        self.app_id = app_id or settings.WECHAT_APP_ID
-        self.app_secret = app_secret or settings.WECHAT_APP_SECRET
-        self.access_token = None
-        self.token_expires_at = None
-        self.http_client = httpx.AsyncClient(timeout=30.0)
+    @staticmethod
+    def _require_draft_write_enabled() -> None:
+        if not settings.WECHAT_DRAFT_WRITES_ENABLED:
+            raise RuntimeError("wechat_draft_write_disabled")
 
-    async def get_access_token(self) -> str:
-        """
-        Get WeChat access token, caching it until expiration.
-        """
-        # Check if token is still valid
-        if self.access_token and self.token_expires_at:
-            if datetime.now() < self.token_expires_at:
-                return self.access_token
+    @staticmethod
+    def _reject_formal_publish() -> None:
+        raise RuntimeError("formal_wechat_publish_disabled")
 
-        # Fetch new token
+    def __init__(self):
+        # 增强HTTP客户端配置
+        # 明确禁用代理，避免代理配置问题
+        self.http_client = LazyAsyncClient(lambda: httpx.AsyncClient(
+            verify=True,  # 启用SSL证书验证（安全）
+            timeout=httpx.Timeout(120.0, connect=10.0, read=60.0, write=60.0),
+            follow_redirects=True,
+            limits=httpx.Limits(
+                max_keepalive_connections=5, max_connections=10, keepalive_expiry=30.0
+            ),
+            # 明确禁用代理
+            trust_env=False,
+        ))
+
+    async def get_access_token(self, app_id: str, app_secret: str) -> str:
+        """Fetch a token for connection checks without logging credentials or payloads."""
         try:
-            url = "https://api.weixin.qq.com/cgi-bin/token"
-            params = {
-                "grant_type": "client_credential",
-                "appid": self.app_id,
-                "secret": self.app_secret
-            }
-
-            response = await self.http_client.get(url, params=params)
+            response = await self.http_client.get(
+                "https://api.weixin.qq.com/cgi-bin/token",
+                params={
+                    "grant_type": "client_credential",
+                    "appid": app_id,
+                    "secret": app_secret,
+                },
+            )
             response.raise_for_status()
             data = response.json()
-
-            if "errcode" in data:
-                logger.error(f"WeChat API error: {data}")
-                raise Exception(f"WeChat API error: {data.get('errmsg', 'Unknown error')}")
-
-            self.access_token = data["access_token"]
-            expires_in = data.get("expires_in", 7200)
-            self.token_expires_at = datetime.now() + timedelta(seconds=expires_in - 300)  # Refresh 5 minutes before expiration
-
-            logger.info("WeChat access token refreshed successfully")
-            return self.access_token
-
-        except Exception as e:
-            logger.error(f"Error getting WeChat access token: {str(e)}")
-            raise
+            token = data.get("access_token")
+            if not isinstance(token, str) or not token:
+                errcode = data.get("errcode", "unknown")
+                logger.warning(
+                    "微信 access_token 请求被拒绝 errcode=%s",
+                    errcode,
+                )
+                raise ValueError(f"wechat_access_token_rejected:{errcode}")
+            logger.info("微信 access_token 获取成功")
+            return token
+        except ValueError as error:
+            if str(error).startswith("wechat_"):
+                raise
+            logger.warning("微信 access_token 响应格式无效")
+            raise ValueError("wechat_access_token_invalid_response") from None
+        except (httpx.ConnectError, httpx.TimeoutException):
+            logger.warning("微信 access_token 请求网络失败")
+            raise ValueError("wechat_access_token_unavailable") from None
+        except Exception as error:
+            logger.warning("微信 access_token 请求失败 type=%s", type(error).__name__)
+            raise ValueError("wechat_access_token_failed") from None
 
     async def upload_media(
         self,
+        access_token: str,
+        media_type: str,
         file_path: str,
-        media_type: str = "image"
-    ) -> Dict[str, Any]:
-        """
-        Upload media file to WeChat server.
-
-        Args:
-            file_path: Path to the media file
-            media_type: Type of media (image, video, voice, thumb)
-
-        Returns:
-            Dict containing media_id and other metadata
-        """
+    ) -> str:
+        """Upload temporary media when the draft-write capability is enabled."""
+        self._require_draft_write_enabled()
         try:
-            access_token = await self.get_access_token()
-            url = f"https://api.weixin.qq.com/cgi-bin/material/add_material?access_token={access_token}&type={media_type}"
-
-            with open(file_path, "rb") as f:
-                files = {"media": f}
-                response = await self.http_client.post(url, files=files)
-                response.raise_for_status()
-                data = response.json()
-
-            if "errcode" in data and data["errcode"] != 0:
-                logger.error(f"WeChat upload error: {data}")
-                raise Exception(f"Upload failed: {data.get('errmsg', 'Unknown error')}")
-
-            logger.info(f"Media uploaded successfully: {data.get('media_id')}")
-            return data
-
-        except Exception as e:
-            logger.error(f"Error uploading media: {str(e)}")
-            raise
-
-    async def upload_image_from_url(
-        self,
-        image_url: str
-    ) -> Dict[str, Any]:
-        """
-        Download image from URL and upload to WeChat.
-
-        Args:
-            image_url: URL of the image to upload
-
-        Returns:
-            Dict containing media_id
-        """
-        try:
-            # Download image
-            response = await self.http_client.get(image_url)
-            response.raise_for_status()
-            image_data = response.content
-
-            # Upload to WeChat
-            access_token = await self.get_access_token()
-            url = f"https://api.weixin.qq.com/cgi-bin/material/add_material?access_token={access_token}&type=image"
-
-            files = {"media": ("image.jpg", image_data, "image/jpeg")}
-            response = await self.http_client.post(url, files=files)
+            with open(file_path, "rb") as file_obj:
+                response = await self.http_client.post(
+                    "https://api.weixin.qq.com/cgi-bin/media/upload",
+                    params={"access_token": access_token, "type": media_type},
+                    files={"media": file_obj},
+                )
             response.raise_for_status()
             data = response.json()
+            media_id = data.get("media_id")
+            if not isinstance(media_id, str) or not media_id:
+                logger.warning("微信临时素材上传失败 errcode=%s", data.get("errcode", "unknown"))
+                raise ValueError("wechat_media_upload_rejected")
+            return media_id
+        except ValueError as error:
+            if str(error).startswith("wechat_"):
+                raise
+            raise ValueError("wechat_media_upload_invalid_response") from None
+        except (OSError, httpx.HTTPError):
+            logger.warning("微信临时素材上传失败")
+            raise ValueError("wechat_media_upload_failed") from None
 
-            if "errcode" in data and data["errcode"] != 0:
-                logger.error(f"WeChat upload error: {data}")
-                raise Exception(f"Upload failed: {data.get('errmsg', 'Unknown error')}")
+    async def upload_article_image(self, access_token: str, file_path: str) -> str:
+        """Upload an inline article image when draft writes are enabled."""
+        self._require_draft_write_enabled()
+        try:
+            with open(file_path, "rb") as file_obj:
+                response = await self.http_client.post(
+                    "https://api.weixin.qq.com/cgi-bin/media/uploadimg",
+                    params={"access_token": access_token},
+                    files={"media": file_obj},
+                )
+            response.raise_for_status()
+            data = response.json()
+            image_url = data.get("url")
+            if not isinstance(image_url, str) or not image_url:
+                logger.warning("微信正文图片上传失败 errcode=%s", data.get("errcode", "unknown"))
+                raise ValueError("wechat_article_image_upload_rejected")
+            return image_url
+        except ValueError as error:
+            if str(error).startswith("wechat_"):
+                raise
+            raise ValueError("wechat_article_image_invalid_response") from None
+        except (OSError, httpx.HTTPError):
+            logger.warning("微信正文图片上传失败")
+            raise ValueError("wechat_article_image_upload_failed") from None
 
-            logger.info(f"Image uploaded successfully: {data.get('media_id')}")
-            return data
+    async def upload_permanent_material(
+        self,
+        access_token: str,
+        media_type: str,
+        file_path: str,
+        description: Optional[Dict[str, Any]] = None,
+    ) -> str:
+        """Upload permanent media when the draft-write capability is enabled."""
+        self._require_draft_write_enabled()
+        import json
+        import os
 
-        except Exception as e:
-            logger.error(f"Error uploading image from URL: {str(e)}")
-            raise
+        if not os.path.exists(file_path):
+            raise ValueError("wechat_material_file_missing")
+        if os.path.getsize(file_path) > 10 * 1024 * 1024:
+            raise ValueError("wechat_material_file_too_large")
+
+        try:
+            with open(file_path, "rb") as file_obj:
+                files: Dict[str, Any] = {"media": file_obj}
+                if description:
+                    files["description"] = (
+                        None,
+                        json.dumps(description, ensure_ascii=False),
+                        "application/json",
+                    )
+                response = await self.http_client.post(
+                    "https://api.weixin.qq.com/cgi-bin/material/add_material",
+                    params={"access_token": access_token, "type": media_type},
+                    files=files,
+                )
+            response.raise_for_status()
+            data = response.json()
+            media_id = data.get("media_id")
+            if not isinstance(media_id, str) or not media_id:
+                logger.warning("微信永久素材上传失败 errcode=%s", data.get("errcode", "unknown"))
+                raise ValueError("wechat_material_upload_rejected")
+            return media_id
+        except ValueError as error:
+            if str(error).startswith("wechat_"):
+                raise
+            raise ValueError("wechat_material_invalid_response") from None
+        except (OSError, httpx.HTTPError):
+            logger.warning("微信永久素材上传失败")
+            raise ValueError("wechat_material_upload_failed") from None
 
     async def create_draft(
         self,
-        articles: List[Dict[str, Any]]
-    ) -> Dict[str, Any]:
-        """
-        Create article draft in WeChat.
+        access_token: str,
+        title: str,
+        author: str,
+        digest: str,
+        content: str,
+        cover_media_id: str,
+        content_source_url: str = "",
+        need_open_comment: int = 0,
+        only_fans_can_comment: int = 0,
+    ) -> str:
+        """Create a WeChat draft behind the draft-write capability gate."""
+        self._require_draft_write_enabled()
+        if not cover_media_id:
+            raise ValueError("wechat_cover_media_required")
 
-        Args:
-            articles: List of article dicts with title, content, author, digest, etc.
-
-        Returns:
-            Dict containing media_id (draft_id)
-        """
+        article = {
+            "title": title[:64],
+            "author": author[:8],
+            "digest": digest[:120],
+            "content": content,
+            "content_source_url": content_source_url,
+            "thumb_media_id": cover_media_id,
+            "show_cover_pic": 1,
+            "need_open_comment": need_open_comment,
+            "only_fans_can_comment": only_fans_can_comment,
+        }
         try:
-            access_token = await self.get_access_token()
-            url = f"https://api.weixin.qq.com/cgi-bin/draft/add?access_token={access_token}"
-
-            payload = {
-                "articles": articles
-            }
-
-            response = await self.http_client.post(url, json=payload)
+            response = await self.http_client.post(
+                "https://api.weixin.qq.com/cgi-bin/draft/add",
+                params={"access_token": access_token},
+                json={"articles": [article]},
+            )
             response.raise_for_status()
             data = response.json()
-
-            if "errcode" in data and data["errcode"] != 0:
-                logger.error(f"WeChat draft creation error: {data}")
-                raise Exception(f"Draft creation failed: {data.get('errmsg', 'Unknown error')}")
-
-            logger.info(f"Draft created successfully: {data.get('media_id')}")
-            return data
-
-        except Exception as e:
-            logger.error(f"Error creating draft: {str(e)}")
-            raise
+            draft_id = data.get("media_id")
+            if not isinstance(draft_id, str) or not draft_id:
+                logger.warning("微信草稿创建失败 errcode=%s", data.get("errcode", "unknown"))
+                raise ValueError("wechat_draft_create_rejected")
+            logger.info("微信草稿创建成功")
+            return draft_id
+        except ValueError as error:
+            if str(error).startswith("wechat_"):
+                raise
+            raise ValueError("wechat_draft_invalid_response") from None
+        except httpx.HTTPError:
+            logger.warning("微信草稿创建请求失败")
+            raise ValueError("wechat_draft_create_failed") from None
 
     async def publish_article(
         self,
-        media_id: str
+        access_token: str,
+        draft_id: str,
+        is_to_all: bool = False,
+        tag_id: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """
-        Publish article from draft.
-
-        Args:
-            media_id: Draft media_id
-
-        Returns:
-            Dict containing publish_id and article_id
-        """
-        try:
-            access_token = await self.get_access_token()
-            url = f"https://api.weixin.qq.com/cgi-bin/freepublish/submit?access_token={access_token}"
-
-            payload = {
-                "media_id": media_id
-            }
-
-            response = await self.http_client.post(url, json=payload)
-            response.raise_for_status()
-            data = response.json()
-
-            if "errcode" in data and data["errcode"] != 0:
-                logger.error(f"WeChat publish error: {data}")
-                raise Exception(f"Publish failed: {data.get('errmsg', 'Unknown error')}")
-
-            logger.info(f"Article published successfully: {data.get('publish_id')}")
-            return data
-
-        except Exception as e:
-            logger.error(f"Error publishing article: {str(e)}")
-            raise
+        """Formal WeChat publishing is intentionally unsupported."""
+        del access_token, draft_id, is_to_all, tag_id
+        self._reject_formal_publish()
 
     async def get_publish_status(
         self,
-        publish_id: str
+        access_token: str,
+        publish_id: str,
     ) -> Dict[str, Any]:
-        """
-        Get article publish status.
+        """Formal publish status is unavailable because formal publishing is unsupported."""
+        del access_token, publish_id
+        self._reject_formal_publish()
 
-        Args:
-            publish_id: Publish ID returned from submit
-
-        Returns:
-            Dict containing publish status and article_id if published
-        """
+    async def delete_draft(self, access_token: str, draft_id: str) -> bool:
+        """Delete a WeChat draft behind the draft-write capability gate."""
+        self._require_draft_write_enabled()
         try:
-            access_token = await self.get_access_token()
-            url = f"https://api.weixin.qq.com/cgi-bin/freepublish/get?access_token={access_token}"
-
-            payload = {
-                "publish_id": publish_id
-            }
-
-            response = await self.http_client.post(url, json=payload)
+            response = await self.http_client.post(
+                "https://api.weixin.qq.com/cgi-bin/draft/delete",
+                params={"access_token": access_token},
+                json={"media_id": draft_id},
+            )
             response.raise_for_status()
             data = response.json()
+            return data.get("errcode") == 0
+        except (ValueError, httpx.HTTPError):
+            logger.warning("微信草稿删除请求失败")
+            raise ValueError("wechat_draft_delete_failed") from None
 
-            if "errcode" in data and data["errcode"] != 0:
-                logger.error(f"WeChat get status error: {data}")
-                raise Exception(f"Get status failed: {data.get('errmsg', 'Unknown error')}")
-
-            return data
-
-        except Exception as e:
-            logger.error(f"Error getting publish status: {str(e)}")
-            raise
-
-    async def delete_draft(
+    async def auto_publish(
         self,
-        media_id: str
+        app_id: str,
+        app_secret: str,
+        title: str,
+        author: str,
+        digest: str,
+        content: str,
+        cover_image_path: str,
+        is_to_all: bool = False,
+        tag_id: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """
-        Delete article draft.
+        """Automatic formal publishing is intentionally unsupported."""
+        del app_id, app_secret, title, author, digest, content, cover_image_path, is_to_all, tag_id
+        self._reject_formal_publish()
 
-        Args:
-            media_id: Draft media_id
+    async def auto_publish_from_markdown(
+        self,
+        app_id: str,
+        app_secret: str,
+        title: str,
+        author: str,
+        markdown_content: str,
+        cover_image_path: str,
+        is_to_all: bool = False,
+        tag_id: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Automatic formal publishing is intentionally unsupported."""
+        del app_id, app_secret, title, author, markdown_content, cover_image_path, is_to_all, tag_id
+        self._reject_formal_publish()
 
-        Returns:
-            Dict containing result
-        """
-        try:
-            access_token = await self.get_access_token()
-            url = f"https://api.weixin.qq.com/cgi-bin/draft/delete?access_token={access_token}"
+    def _simple_markdown_to_html(self, markdown_content: str) -> str:
+        """简单的 Markdown 转 HTML（基于成功脚本的逻辑）"""
+        import re
 
-            payload = {
-                "media_id": media_id
-            }
+        html = markdown_content
 
-            response = await self.http_client.post(url, json=payload)
-            response.raise_for_status()
-            data = response.json()
+        # 转换标题
+        html = re.sub(r"^### (.*?)$", r"<h3>\1</h3>", html, flags=re.MULTILINE)
+        html = re.sub(r"^## (.*?)$", r"<h2>\1</h2>", html, flags=re.MULTILINE)
+        html = re.sub(r"^# (.*?)$", r"<h1>\1</h1>", html, flags=re.MULTILINE)
 
-            if "errcode" in data and data["errcode"] != 0:
-                logger.error(f"WeChat delete draft error: {data}")
-                raise Exception(f"Delete draft failed: {data.get('errmsg', 'Unknown error')}")
+        # 转换粗体
+        html = re.sub(r"\*\*(.*?)\*\*", r"<strong>\1</strong>", html)
 
-            logger.info(f"Draft deleted successfully: {media_id}")
-            return data
+        # 转换列表
+        html = re.sub(r"^\* (.*?)$", r"<p>\1</p>", html, flags=re.MULTILINE)
+        html = re.sub(r"^- (.*?)$", r"<p>\1</p>", html, flags=re.MULTILINE)
 
-        except Exception as e:
-            logger.error(f"Error deleting draft: {str(e)}")
-            raise
+        # 转换段落
+        html = re.sub(r"\n\n", "</p><p>", html)
 
-    async def get_user_info(self) -> Dict[str, Any]:
-        """
-        Get WeChat account information.
-        """
-        try:
-            access_token = await self.get_access_token()
-            url = f"https://api.weixin.qq.com/cgi-bin/account/getaccountbasicinfo?access_token={access_token}"
+        # 包装在 section 标签中
+        html = f"<section><p>{html}</p></section>"
 
-            response = await self.http_client.get(url)
-            response.raise_for_status()
-            data = response.json()
+        return html
 
-            if "errcode" in data and data["errcode"] != 0:
-                logger.error(f"WeChat get account info error: {data}")
-                raise Exception(f"Get account info failed: {data.get('errmsg', 'Unknown error')}")
-
-            return data
-
-        except Exception as e:
-            logger.error(f"Error getting user info: {str(e)}")
-            raise
+    async def publish_from_markdown_simple(
+        self,
+        app_id: str,
+        app_secret: str,
+        title: str,
+        author: str,
+        markdown_content: str,
+        summary: str = "",
+        cover_image_path: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Legacy Markdown publishing is intentionally unsupported."""
+        del app_id, app_secret, title, author, markdown_content, summary, cover_image_path
+        self._reject_formal_publish()
 
     async def close(self):
-        """Close HTTP client."""
+        """关闭HTTP客户端"""
         await self.http_client.aclose()
 
 
-# Global instance
-wechat_service = WeChatService()
+# 全局实例
+wechat_service = WeChatPublishService()

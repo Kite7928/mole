@@ -1,0 +1,64 @@
+# M6 流程模型 — 无审批子流
+model_type: FLOW
+version: "1.0"
+domain: "公众号内容工作台"
+
+flows:
+  - id: FLOW-HOTSPOT-TO-DRAFT
+    name: 从热点到微信草稿
+    funcId: PROC-01
+    flowType: COLLABORATION
+    businessObjectRefs: [AGG-HOTSPOT-001, AGG-ARTICLE-001, AGG-IMAGE-JOB-001]
+    roleRefs: [ROLE-01, ROLE-02]
+    trigger: { triggerType: MANUAL }
+    startActivity: A01
+    endActivities: [A09, A10]
+    activities:
+      - { activityId: A01, name: 开始, activityType: START, nextActivities: [A02] }
+      - { activityId: A02, name: 选题, activityType: USER_TASK, roleRef: ROLE-01, behaviorRef: Hotspot_QueryWritable, nextActivities: [A03] }
+      - { activityId: A03, name: 一键成稿, activityType: USER_TASK, roleRef: ROLE-01, behaviorRef: Article_CreateFromHotspot, nextActivities: [A04] }
+      - { activityId: A04, name: 自动配图, activityType: SYSTEM_TASK, roleRef: ROLE-02, behaviorRef: ImageJob_AutoGenerate, nextActivities: [A05] }
+      - activityId: A05
+        name: 有无封面
+        activityType: GATEWAY
+        branches:
+          - { branchName: 有封面, conditionExpression: "article.coverImageUrl != null", targetActivity: A06, isDefault: true }
+          - { branchName: 无封面默认阻断, conditionExpression: "article.coverImageUrl == null && !session.allowNoCover", targetActivity: A10 }
+          - { branchName: 当次确认降级, conditionExpression: "session.allowNoCover == true", targetActivity: A06 }
+      - { activityId: A06, name: 质检, activityType: SYSTEM_TASK, roleRef: ROLE-02, behaviorRef: Article_QualityCheck, nextActivities: [A07] }
+      - activityId: A07
+        name: 质检结果
+        activityType: GATEWAY
+        branches:
+          - { branchName: 通过, conditionExpression: "qualityCheckStatus != 'blocked'", targetActivity: A08, isDefault: true }
+          - { branchName: 阻断, conditionExpression: "qualityCheckStatus == 'blocked'", targetActivity: A10 }
+      - { activityId: A08, name: 推微信草稿, activityType: USER_TASK, roleRef: ROLE-01, behaviorRef: Article_PublishWechatDraft, nextActivities: [A09] }
+      - { activityId: A09, name: 结束-已推送, activityType: END }
+      - { activityId: A10, name: 结束-停在ready, activityType: END }
+
+  - id: FLOW-WORKBENCH-TO-DRAFT
+    name: 写作台手工成稿到草稿
+    funcId: PROC-02
+    flowType: COLLABORATION
+    roleRefs: [ROLE-01, ROLE-02]
+    trigger: { triggerType: MANUAL }
+    startActivity: B01
+    endActivities: [B04]
+    activities:
+      - { activityId: B01, name: 开始, activityType: START, nextActivities: [B02] }
+      - { activityId: B02, name: 生成或流式, activityType: USER_TASK, roleRef: ROLE-01, behaviorRef: Article_GenerateWorkbench, nextActivities: [B03] }
+      - { activityId: B03, name: 保存, activityType: USER_TASK, roleRef: ROLE-01, behaviorRef: Article_Save, nextActivities: [B04] }
+      - { activityId: B04, name: 合流配图, activityType: SUB_FLOW_CALL, subFlowRef: FLOW-HOTSPOT-TO-DRAFT, notes: "从 A04 配图环节接入 PROC-01；流式不内嵌质检" }
+
+  - id: FLOW-HOTSPOT-CRON
+    name: 定时抓取落库
+    funcId: PROC-03
+    flowType: SYSTEM
+    roleRefs: [ROLE-02]
+    trigger: { triggerType: CRON, expression: "每10分钟及启动时" }
+    startActivity: C01
+    endActivities: [C03]
+    activities:
+      - { activityId: C01, name: 开始, activityType: START, nextActivities: [C02] }
+      - { activityId: C02, name: 抓取, activityType: SYSTEM_TASK, roleRef: ROLE-02, behaviorRef: Hotspot_FetchCron, nextActivities: [C03] }
+      - { activityId: C03, name: 结束, activityType: END }

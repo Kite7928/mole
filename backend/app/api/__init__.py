@@ -1,3 +1,33 @@
-from . import health, articles, news, wechat, tasks, statistics
+from . import (
+    health,
+    articles,
+    news,
+    observability,
+    wechat,
+    config,
+    unified_ai,
+    unified_ai_advanced,
+    ai_streaming,
+    hotspots,
+    preview,
+    rss_sources,
+    image_providers,
+    uploads,
+)
 
-__all__ = ["health", "articles", "news", "wechat", "tasks", "statistics"]
+__all__ = [
+    "health",
+    "articles",
+    "news",
+    "observability",
+    "wechat",
+    "config",
+    "unified_ai",
+    "unified_ai_advanced",
+    "ai_streaming",
+    "hotspots",
+    "preview",
+    "rss_sources",
+    "image_providers",
+    "uploads",
+]
